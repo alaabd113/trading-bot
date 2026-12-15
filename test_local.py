@@ -277,6 +277,23 @@ check("dismiss button closes the paper trade", bot.handle_update(
 check("the alert message is edited after the dismiss", edits[-1]["message_id"] == 12)
 check("balance moved after the manual close", paper.stats(paper.load())["closed"] == 2)
 
+# --------------------------------------------------------------------------- owner binding
+
+
+os.environ.pop("TELEGRAM_CHAT_ID", None)
+store._write_json(store._kv_file(), {})
+check("no chat id: not configured yet", telegram.configured() is False)
+check("no chat id: the token alone still polls", telegram.token_present() is True)
+check("no chat id: no owner source", telegram.owner_source() is None)
+check("the first private /start binds the owner", bot.handle_update(
+    {"message": {"chat": {"id": 909090, "type": "private"}, "text": "/start"}}) == "bound_owner+menu")
+check("the owner chat is saved", str(store.kv_get("owner_chat_id")) == "909090")
+check("configured once bound", telegram.configured() is True)
+check("a second chat is ignored after binding", bot.handle_update(
+    {"message": {"chat": {"id": 123456, "type": "private"}, "text": "/balance"}}) == "ignored_foreign_chat")
+os.environ["TELEGRAM_CHAT_ID"] = "123456"
+check("the env chat id still wins over the stored one", telegram.owner_chat() == "123456")
+
 # --------------------------------------------------------------------------- end to end
 
 
@@ -314,9 +331,21 @@ check("/signals route", "/signals" in routes)
 check("/paper route", "/paper" in routes)
 check("/market route", "/market" in routes)
 health = service.health()
-check("health is ok", json.loads(health.body)["status"] == "ok")
+health_body = json.loads(health.body)
+check("health is ok", health_body["status"] == "ok")
+check(
+    "health reports the telegram binding",
+    {"telegram_configured", "telegram_token_present", "owner_chat_id_bound",
+     "owner_chat_source"} <= set(health_body),
+    str(sorted(health_body)),
+)
+check("health carries no token", "test-token-not-a-real-one" not in health.body.decode())
+bot_payload = service.bot_state()
+check("bot state reports the binding", bot_payload["owner_chat_id_bound"] is True)
+check("bot state carries no chat id", "909090" not in json.dumps(bot_payload)
+      and "123456" not in json.dumps(bot_payload))
 paper_payload = service.paper_state()
 check("paper payload has the balance", paper_payload["balance"] > 0 and "open_trades" in paper_payload)
-check("version is set", service.VERSION == "2.0")
+check("version is set", service.VERSION == "2.1")
 
 print(f"\n{PASSED} checks passed")
