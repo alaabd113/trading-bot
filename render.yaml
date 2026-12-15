@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: msnr-fvg-bot
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.6"
+      - key: MARKET_PROVIDER
+        value: yahoo
+      - key: SCAN_INTERVAL_MINUTES
+        value: "5"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false          # set in the dashboard, never in the repo
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: TWELVEDATA_API_KEY
+        sync: false          # optional: only to switch provider
+      - key: ADMIN_TOKEN
+        sync: false          # optional: protects POST /scan
