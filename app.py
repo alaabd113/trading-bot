@@ -13,7 +13,9 @@ Background work
                   opens a paper trade per signal and closes the ones that hit.
   * market loop - every MARKET_INTERVAL_MINUTES (120) it sends one short
                   market read per symbol.
-  * poll loop   - long-polls Telegram for commands and button presses.
+  * poll loop   - long-polls Telegram for commands and button presses as soon
+                  as TELEGRAM_BOT_TOKEN exists, and binds the first private
+                  chat that writes as the owner (no TELEGRAM_CHAT_ID needed).
 
 It never trades: no MT5, no broker, no orders. Paper only.
 """
@@ -36,7 +38,7 @@ import runner
 import store
 import telegram
 
-VERSION = "2.0"
+VERSION = "2.1"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
@@ -50,6 +52,8 @@ _loop_state: dict = {
     "last_market": None,
     "last_market_error": None,
     "poll_runs": 0,
+    "poll_updates": 0,
+    "last_poll": None,
     "poll_error": None,
     "last_command": None,
 }
@@ -96,21 +100,30 @@ async def _market_loop() -> None:
 
 
 async def _poll_loop() -> None:
-    if not telegram.configured():
+    """Long-poll whenever a token exists; the owner chat binds itself on /start."""
+    if not telegram.token_present():
         return
     await asyncio.to_thread(telegram.drop_webhook)
     offset = int(store.kv_get("tg_offset") or 0)
     while True:
         try:
-            updates = await asyncio.to_thread(telegram.get_updates, offset, 25)
+            worked, updates, error = await asyncio.to_thread(
+                telegram.get_updates, offset, 25
+            )
+            _loop_state["poll_runs"] += 1
+            _loop_state["last_poll"] = store.now_iso()
+            if not worked:
+                _loop_state["poll_error"] = error
+                await asyncio.sleep(5)
+                continue
+            _loop_state["poll_error"] = None
             for update in updates:
                 offset = max(offset, int(update.get("update_id") or 0) + 1)
                 result = await asyncio.to_thread(bot.handle_update, update)
+                _loop_state["poll_updates"] += 1
                 _loop_state["last_command"] = {"at": store.now_iso(), "result": result}
             if updates:
                 await asyncio.to_thread(store.kv_set, "tg_offset", offset)
-                _loop_state["poll_runs"] += 1
-                _loop_state["poll_error"] = None
         except Exception as exc:  # noqa: BLE001
             _loop_state["poll_error"] = f"{type(exc).__name__}: {exc}"
             await asyncio.sleep(5)
@@ -172,6 +185,10 @@ def health() -> JSONResponse:
             "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "scan_interval_minutes": INTERVAL_MINUTES,
             "market_interval_minutes": MARKET_INTERVAL_MINUTES,
+            "telegram_token_present": telegram.token_present(),
+            "telegram_configured": telegram.configured(),
+            "owner_chat_id_bound": telegram.owner_bound(),
+            "owner_chat_source": telegram.owner_source(),
             "oanda_key_present": bool(os.environ.get("OANDA_API_TOKEN", "").strip()),
             "oanda_env": (os.environ.get("OANDA_ENV", "practice") or "practice").strip().lower(),
             "oanda_instruments": {
@@ -243,8 +260,12 @@ def bot_state() -> dict:
     """What the poller has seen; no token, no chat id."""
     return {
         "telegram_configured": telegram.configured(),
+        "owner_chat_id_bound": telegram.owner_bound(),
+        "owner_chat_source": telegram.owner_source(),
         "offset": store.kv_get("tg_offset"),
         "last_command": _loop_state.get("last_command"),
         "poll_runs": _loop_state.get("poll_runs"),
+        "poll_updates": _loop_state.get("poll_updates"),
+        "last_poll": _loop_state.get("last_poll"),
         "poll_error": _loop_state.get("poll_error"),
     }
