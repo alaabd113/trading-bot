@@ -5,8 +5,12 @@ chat is TELEGRAM_CHAT_ID when that is set; otherwise the first private chat that
 writes to the bot is saved as ``owner_chat_id`` in the store and used from then
 on for everything the bot sends. Any other chat is ignored and never answered.
 
+The store also keeps ``owner_chat_bound_since`` (UTC ISO) next to the chat id, so
+/health can show how long this instance's binding has been alive — useful
+because Render's free disk drops the store on every deploy.
+
 Nothing here reads a secret from a file, and nothing here ever logs, returns or
-formats the token or the owner's chat id.
+formats the token.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import store
 API = "https://api.telegram.org"
 TIMEOUT = float(os.environ.get("TELEGRAM_HTTP_TIMEOUT", "20"))
 OWNER_KEY = "owner_chat_id"
+OWNER_SINCE_KEY = "owner_chat_bound_since"
 
 
 # --------------------------------------------------------------------------- owner
@@ -58,6 +63,17 @@ def owner_bound() -> bool:
     return bool(owner_chat())
 
 
+def owner_since() -> str | None:
+    """When the store bound the owner chat (UTC ISO), None when it is not bound."""
+    if not owner_chat():
+        return None
+    try:
+        stamp = str(store.kv_get(OWNER_SINCE_KEY) or "").strip()
+    except Exception:  # noqa: BLE001
+        return None
+    return stamp or None
+
+
 def bind_owner(chat_id) -> bool:
     """Save this chat as the owner, once. True when it is the owner afterwards."""
     chat_id = str(chat_id or "").strip()
@@ -68,6 +84,7 @@ def bind_owner(chat_id) -> bool:
         return current == chat_id
     try:
         store.kv_set(OWNER_KEY, chat_id)
+        store.kv_set(OWNER_SINCE_KEY, store.now_iso())
     except Exception:  # noqa: BLE001
         return False
     return owner_chat() == chat_id
