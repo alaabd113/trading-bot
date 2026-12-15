@@ -1,0 +1,218 @@
+"""Paper portfolio: a 1 000 USD book that takes every FVG signal.
+
+Sizing: 1% of the current balance is risked per trade, so the stop distance
+sets the size (the gold-equivalent lot is reported for scale). Each closed
+trade moves the balance, and the balance is what the next trade sizes from.
+
+State lives in ``data/paper.json`` (DATA_DIR). On a host without a persistent
+disk it starts fresh after a redeploy; ``PAPER_RESET=1`` clears it on purpose.
+Nothing here touches a broker, MT5 or real money.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import store
+
+START_BALANCE = float(os.environ.get("PAPER_START_BALANCE", "1000"))
+RISK_PCT = float(os.environ.get("PAPER_RISK_PCT", "0.01"))
+GOLD_UNITS_PER_LOT = 100.0  # one gold lot is 100 oz, so 0.01 lot is 1 oz
+
+
+def _file() -> Path:
+    return store.data_dir() / "paper.json"
+
+
+def fresh() -> dict:
+    return {
+        "created_at": store.now_iso(),
+        "start_balance": START_BALANCE,
+        "balance": START_BALANCE,
+        "next_id": 1,
+        "trades": [],
+        "curve": [START_BALANCE],
+    }
+
+
+def load() -> dict:
+    path = _file()
+    if path.exists() and os.environ.get("PAPER_RESET") == "1":
+        path.unlink()
+    if not path.exists():
+        return fresh()
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return fresh()
+    if not isinstance(state, dict):
+        return fresh()
+    for key, value in fresh().items():
+        state.setdefault(key, value)
+    return state
+
+
+def save(state: dict) -> None:
+    state["trades"] = state["trades"][-500:]
+    state["curve"] = state["curve"][-200:]
+    path = _file()
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def gold_lot(units: float) -> float:
+    return units / GOLD_UNITS_PER_LOT
+
+
+def open_trades(state: dict) -> list[dict]:
+    return [t for t in state["trades"] if t.get("status") == "open"]
+
+
+def by_key(state: dict, key: str) -> dict | None:
+    for trade in state["trades"]:
+        if trade.get("key") == key:
+            return trade
+    return None
+
+
+def open_from_signal(state: dict, sig) -> dict | None:
+    """Open one paper trade for a signal, once. Returns the trade or None."""
+    if by_key(state, sig.key) is not None:
+        return None
+    risk_price = abs(float(sig.entry) - float(sig.stop))
+    if risk_price <= 0:
+        return None
+    risk_usd = round(state["balance"] * RISK_PCT, 2)
+    if risk_usd <= 0:
+        return None
+    units = risk_usd / risk_price
+    trade = {
+        "id": int(state["next_id"]),
+        "key": sig.key,
+        "symbol": sig.symbol,
+        "direction": sig.direction,
+        "entry": float(sig.entry),
+        "stop": float(sig.stop),
+        "target": float(sig.target),
+        "risk_price": round(risk_price, 8),
+        "units": round(units, 6),
+        "gold_lot": round(gold_lot(units), 4),
+        "risk_usd": risk_usd,
+        "status": "open",
+        "opened_at": store.now_iso(),
+        "fill_time": int(sig.fill_time),
+        "exit": None,
+        "closed_at": None,
+        "pnl": None,
+        "r": None,
+        "balance_after": None,
+        "result": None,
+        "reason": None,
+    }
+    state["next_id"] = int(state["next_id"]) + 1
+    state["trades"].append(trade)
+    return trade
+
+
+def _walk(trade: dict, candles: list[dict]) -> tuple[float, int, str] | None:
+    """First touch of the stop or the target on a closed bar after the fill.
+
+    Stop is checked before target inside the same bar, the same way the
+    backtests counted it: the pessimistic reading, never the flattering one.
+    """
+    stop = trade["stop"]
+    target = trade["target"]
+    buy = trade["direction"] == "buy"
+    for candle in candles:
+        ts = int(candle["ts"])
+        if ts <= int(trade["fill_time"]):
+            continue
+        if buy:
+            if candle["low"] <= stop:
+                return stop, ts, "stop"
+            if candle["high"] >= target:
+                return target, ts, "target"
+        else:
+            if candle["high"] >= stop:
+                return stop, ts, "stop"
+            if candle["low"] <= target:
+                return target, ts, "target"
+    return None
+
+
+def _book(state: dict, trade: dict, exit_price: float, ts: int, reason: str) -> dict:
+    direction = 1 if trade["direction"] == "buy" else -1
+    gross = (float(exit_price) - float(trade["entry"])) * direction * float(trade["units"])
+    pnl = round(gross, 2)
+    trade["status"] = "closed"
+    trade["exit"] = round(float(exit_price), 8)
+    trade["closed_at"] = datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+    trade["pnl"] = pnl
+    trade["risk_usd"] = trade["risk_usd"] or 1.0
+    trade["r"] = round(pnl / float(trade["risk_usd"]), 2)
+    trade["result"] = "win" if pnl > 0 else ("loss" if pnl < 0 else "flat")
+    trade["reason"] = reason
+    state["balance"] = round(float(state["balance"]) + pnl, 2)
+    trade["balance_after"] = state["balance"]
+    state["curve"].append(state["balance"])
+    return trade
+
+
+def evaluate(state: dict, candles_by_symbol: dict[str, list[dict]]) -> list[dict]:
+    """Close every open trade whose stop or target a closed bar has touched."""
+    closed: list[dict] = []
+    for trade in open_trades(state):
+        candles = candles_by_symbol.get(trade["symbol"]) or []
+        if not candles:
+            continue
+        hit = _walk(trade, candles)
+        if not hit:
+            continue
+        exit_price, ts, reason = hit
+        closed.append(_book(state, trade, exit_price, ts, reason))
+    return closed
+
+
+def close_at_market(state: dict, trade: dict, price_now: float, reason: str = "manual") -> dict:
+    """Close an open trade at the last known price (the dismiss button)."""
+    ts = int(datetime.now(timezone.utc).timestamp())
+    return _book(state, trade, float(price_now), ts, reason)
+
+
+def stats(state: dict) -> dict:
+    closed = [t for t in state["trades"] if t.get("status") == "closed"]
+    opened = open_trades(state)
+    pnls = [t.get("pnl") or 0.0 for t in closed]
+    wins = [p for p in pnls if p > 0]
+    best = max(closed, key=lambda t: t.get("pnl") or 0.0) if closed else None
+    worst = min(closed, key=lambda t: t.get("pnl") or 0.0) if closed else None
+    r_values = [t.get("r") or 0.0 for t in closed]
+    return {
+        "balance": float(state["balance"]),
+        "start_balance": float(state["start_balance"]),
+        "net": round(float(state["balance"]) - float(state["start_balance"]), 2),
+        "closed": len(closed),
+        "open": len(opened),
+        "wins": len(wins),
+        "losses": len(closed) - len(wins),
+        "win_rate": round(100.0 * len(wins) / len(closed), 1) if closed else 0.0,
+        "total_r": round(sum(r_values), 2),
+        "best": best,
+        "worst": worst,
+        "curve": list(state["curve"]),
+    }
+
+
+def last_trades(state: dict, limit: int = 10) -> list[dict]:
+    closed = [t for t in state["trades"] if t.get("status") == "closed"]
+    return closed[-limit:][::-1]

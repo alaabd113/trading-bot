@@ -19,6 +19,12 @@ services:
         sync: false          # set in the dashboard, never in the repo
       - key: SCAN_INTERVAL_MINUTES
         value: "5"
+      - key: MARKET_INTERVAL_MINUTES
+        value: "120"
+      - key: PAPER_START_BALANCE
+        value: "1000"
+      - key: PAPER_RISK_PCT
+        value: "0.01"
       - key: TELEGRAM_BOT_TOKEN
         sync: false          # set in the dashboard, never in the repo
       - key: TELEGRAM_CHAT_ID

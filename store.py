@@ -26,6 +26,17 @@ def _file() -> Path:
     return data_dir() / "state.json"
 
 
+def _write_json(path: Path, payload: dict) -> None:
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def load() -> dict:
     path = _file()
     if not path.exists():
@@ -44,16 +55,40 @@ def load() -> dict:
 def save(state: dict) -> None:
     state["seen"] = state["seen"][-MAX_SEEN:]
     state["log"] = state["log"][-200:]
-    path = _file()
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    _write_json(_file(), state)
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------- key/value
+# A separate file for the two things written outside the scan (the Telegram
+# update offset and the last market read), so a scan and a poll cannot
+# overwrite each other's half of the state.
+
+
+def _kv_file() -> Path:
+    return data_dir() / "kv.json"
+
+
+def kv() -> dict:
+    path = _kv_file()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def kv_get(key: str, default=None):
+    return kv().get(key, default)
+
+
+def kv_set(key: str, value) -> None:
+    data = kv()
+    data[key] = value
+    data = dict(sorted(data.items()))
+    _write_json(_kv_file(), data)
