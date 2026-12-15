@@ -41,7 +41,9 @@ TWELVEDATA_SYMBOL = {
     "BTCUSD": "BTC/USD",
     "USDJPY": "USD/JPY",
     "GBPUSD": "GBP/USD",
-    "US100": "NDX",
+    # Twelve Data's free plan carries no index feed (NDX is not served), so the
+    # Nasdaq-100 is read through QQQ, the ETF that tracks the same index.
+    "US100": "QQQ",
 }
 
 YAHOO_RANGE = {"1h": "3mo", "5m": "5d"}
@@ -162,6 +164,7 @@ def _twelvedata(symbol: str, interval: str) -> list[dict]:
         "interval": interval,
         "outputsize": "400",
         "order": "ASC",
+        "timezone": "UTC",
         "apikey": key,
     }
     with httpx.Client(timeout=TIMEOUT, headers=HEADERS, follow_redirects=True) as client:
@@ -176,7 +179,7 @@ def _twelvedata(symbol: str, interval: str) -> list[dict]:
         raise ProviderError(f"twelvedata {symbol} {interval}: no candles")
     rows = []
     for v in values:
-        # "2026-12-15 04:00:00", in the symbol's own market time (UTC for these)
+        # "2026-12-15 04:00:00", asked for in UTC with the timezone param above
         stamp = datetime.strptime(v["datetime"][:19], "%Y-%m-%d %H:%M:%S")
         rows.append(
             {
