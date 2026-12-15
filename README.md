@@ -1,7 +1,7 @@
 # MSNR FVG bot — Render + Telegram
 
 سكانر فجوات FVG على فريم H1 للرموز المعتمدة (XAUUSD, BTCUSD, USDJPY, GBPUSD, US100)
-يرسل إشارة تلغرام عربية لكل فجوة جديدة، ويشتغل كخدمة دائمة على Render.
+يرسل إشافة تلغرام عربية لكل فجوة جديدة، ويشتغل كخدمة دائمة على Render.
 **لا يتداول ولا يلمس MT5 ولا يفتح أي صفقة — تنبيهات فقط.**
 
 ## القاعدة المطبّقة (نفس قواعد الاختبار الظلي المعتمد)
@@ -21,7 +21,8 @@
 |---|---|
 | `app.py` | خدمة FastAPI: `/health`, `/scan`, `/signals` + حلقة الفحص كل 5 دقائق |
 | `scanner.py` | كشف FVG وحساب الدخول/الوقف/الهدف وATR (بايثون صافي، بلا numpy) |
-| `providers.py` | جلب الشموع: Yahoo (بلا مفتاح، افتراضي) وTwelve Data (بمفتاح من البيئة) |
+| `providers.py` | جلب الشموع: OANDA أولاً (v20)، ثم Twelve Data، ثم Yahoo كخيار أخير |
+| `providers_oanda.py` | OANDA v20 REST: شموع الوسيط نفسه (practice أو live) عبر `OANDA_API_TOKEN` |
 | `telegram.py` | صياغة الرسالة العربية وإرسالها عبر Bot API |
 | `runner.py` | دورة الفحص: جلب → كشف → منع التكرار → إرسال |
 | `store.py` | حالة JSON لمنع تكرار نفس الإشارة |
@@ -40,9 +41,11 @@
 مكان إدخالها في Render: **Dashboard → الخدمة → Environment → Environment Variables → Add Environment Variable**، ثم Save (الخدمة تعيد النشر تلقائياً).
 أو من ملف `render.yaml` عند استخدام Blueprint: الحقول التي تحمل `sync: false` يطلبها Render منك عند الإنشاء.
 
-مصدر الشموع:
-- افتراضياً Yahoo Finance Chart API (عام، بلا مفتاح): `MARKET_PROVIDER=yahoo` — الذهب عبر `GC=F` لأن XAUUSD الفوري غير متوفر عليه.
-- بديل بمفتاح: `MARKET_PROVIDER=twelvedata` مع `TWELVEDATA_API_KEY`. المفتاح يُقرأ من البيئة وقت الطلب فقط.
+مصدر الشموع (بالأولوية):
+- **OANDA v20 (الأساسي):** `OANDA_API_TOKEN` مع `OANDA_ENV=practice` (أو `live`). الشموع من محرّك الوسيط نفسه: `GET /v3/instruments/{instrument}/candles?granularity=H1&count=400&price=M`، والرموز: `XAU_USD`, `BTC_USD`, `USD_JPY`, `GBP_USD`, `NAS100_USD`. لا تأخير من طرف ثالث: السعر سعر الوسيط، والشمعة H1 تُقرأ بعد إغلاقها.
+- **Twelve Data (بديل):** `TWELVEDATA_API_KEY` فقط. الخطّة المجانية تأخيرها غير محدد رسمياً وسقفها 8 طلبات/دقيقة و800/يوم، ولذلك لا تكفي خمسة رموز كل ٥ دقائق (1440 طلباً/يوم) — عند الاعتماد عليها اجعل `SCAN_INTERVAL_MINUTES=15`.
+- **Yahoo (خيار أخير):** بلا مفتاح، لكنه يرفض عناوين مراكز البيانات (HTTP 429) فلا يصلح على Render. الذهب عبر `GC=F` لأنه لا يوفر XAUUSD الفوري.
+- `MARKET_PROVIDER=auto` (الافتراضي) يختار من المفاتيح الموجودة؛ وضبطه على اسم مزوّد يجبره أولاً. المفاتيح تُقرأ من البيئة وقت الطلب فقط ولا تُكتب في ملف أو سجل.
 
 ## النشر
 
@@ -54,7 +57,7 @@ Render ينشر من مستودع Git. مسارَان:
 3. Runtime: Python · Build: `pip install -r requirements.txt` · Start: `uvicorn app:app --host 0.0.0.0 --port $PORT` · Plan: Free.
 4. Advanced → Health Check Path: `/health`، وأضف متغيرات البيئة.
 
-**ب) ربط GitHub** — يعطي نشراً تلقائياً مع كل push، ويحتاج ربط حساب Git في Account Settings → Git Deployment Credentials.
+**ب) بربط GitHub** — يعطي نشراً تلقائياً مع كل push، ويحتاج ربط حساب Git في Account Settings → Git Deployment Credentials.
 
 بعد النشر:
 5. افتح `https://<اسم-الخدمة>.onrender.com/health` — يجب أن يظهر `"status": "ok"` و`"telegram_configured": true`.
@@ -65,7 +68,7 @@ Render ينشر من مستودع Git. مسارَان:
 ## ملاحظات تشغيل
 
 - الخطة المجانية تُنيم الخدمة بعد ~15 دقيقة بلا طلب خارجي. الحل: ping خارجي كل 10 دقائق على `/health` (cron-job.org أو UptimeRobot)، أو خطة تدفع شهرياً.
-- قرص الخطة المجانية غير دائم: بعد إعادة النشر تُفقد حالة منع التكرار، فقد تتكرر إشارة فجوة ما زالت حيّة مرة واحدة. الحل: Disk مدفوع و`DATA_DIR` عليه.
+- قرص الخطة المجانية غير دائم: بعد إعادة النشر تُفقد حالة منع التكرار، فقد تتكرر إشارة فجوة ما زالة حيّة مرة واحدة. الحل: Disk مدفوع و`DATA_DIR` عليه.
 - ياهو قد يحدّ الطلبات (429) أحياناً؛ الكود يجرّب مرة ثانية، ورسالة الخطأ تظهر في `/health` بحقل `last_error`.
 - لا تنفيذ صفقات، ولا اتصال بـMT5.
 
