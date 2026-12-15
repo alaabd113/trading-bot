@@ -1,14 +1,18 @@
 """Market data for the FVG scanner.
 
-Two routes, tried in order:
+Routes, tried in order (see ``provider_chain``):
 
-1. ``yahoo`` (default) - the public Yahoo Finance chart endpoint. No API key.
-2. ``twelvedata`` - used only when ``TWELVEDATA_API_KEY`` is set in the
-   environment. The key is read from the env at call time and is never
-   written to a file or a log.
+1. ``oanda`` - OANDA v20 REST, the broker's own practice/live feed. Used when
+   ``OANDA_API_TOKEN`` is set. No delay on top of the broker's own prices.
+2. ``twelvedata`` - used when ``TWELVEDATA_API_KEY`` is set. Free tier is
+   delayed and capped (8 credits/min, 800/day), so it is the backup.
+3. ``yahoo`` - public chart endpoint, no key. Last resort: Yahoo refuses
+   datacenter IPs (HTTP 429), so on a cloud host this one only exists as a
+   local fallback.
 
 Every provider returns the same shape: a list of closed candles
 ``{"ts": int_epoch_seconds, "open", "high", "low", "close"}`` sorted by time.
+Keys are read from the env at call time and are never written to a file or a log.
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ from datetime import datetime, timezone
 from typing import Iterable
 
 import httpx
+
+import providers_oanda
 
 # Logical symbols used by the strategy -> each provider's own ticker.
 SYMBOLS: tuple[str, ...] = ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100")
@@ -55,8 +61,36 @@ class ProviderError(RuntimeError):
     """A provider did not return usable candles."""
 
 
+_LAST_OK: str | None = None
+
+
+def provider_chain() -> list[str]:
+    """The routes to try, in order, from what is configured."""
+    forced = os.environ.get("MARKET_PROVIDER", "").strip().lower()
+    order: list[str] = []
+    if forced and forced != "auto":
+        order.append(forced)
+    if providers_oanda.configured():
+        order.append("oanda")
+    if os.environ.get("TWELVEDATA_API_KEY", "").strip():
+        order.append("twelvedata")
+    order.append("yahoo")
+    seen: list[str] = []
+    for name in order:
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
 def provider_name() -> str:
-    return os.environ.get("MARKET_PROVIDER", "yahoo").strip().lower() or "yahoo"
+    """The route in force: the forced one, else the one that last worked."""
+    forced = os.environ.get("MARKET_PROVIDER", "").strip().lower()
+    if forced and forced != "auto":
+        return forced
+    if _LAST_OK:
+        return _LAST_OK
+    chain = provider_chain()
+    return chain[0] if chain else "none"
 
 
 def symbols() -> list[str]:
@@ -158,21 +192,25 @@ def _twelvedata(symbol: str, interval: str) -> list[dict]:
 
 def fetch_candles(symbol: str, interval: str) -> list[dict]:
     """Fetch one symbol's candles from the configured provider (with fallback)."""
+    global _LAST_OK
     symbol = symbol.upper()
-    if symbol not in YAHOO_SYMBOL:
+    if symbol not in SYMBOLS:
         raise ProviderError(f"unknown symbol {symbol}")
-    order = [provider_name()]
-    if os.environ.get("TWELVEDATA_API_KEY", "").strip() and "twelvedata" not in order:
-        order.append("twelvedata")
-    if "yahoo" not in order:
-        order.append("yahoo")
 
     errors = []
-    for name in order:
+    for name in provider_chain():
         try:
-            if name == "twelvedata":
-                return _twelvedata(symbol, interval)
-            return _yahoo(symbol, interval)
+            if name == "oanda":
+                rows = providers_oanda.fetch(symbol, interval)
+            elif name == "twelvedata":
+                rows = _twelvedata(symbol, interval)
+            elif name == "yahoo":
+                rows = _yahoo(symbol, interval)
+            else:
+                raise ProviderError(f"unknown provider {name}")
         except Exception as exc:  # noqa: BLE001 - fall through to the next route
             errors.append(f"{name}: {exc}")
+            continue
+        _LAST_OK = name
+        return rows
     raise ProviderError("; ".join(errors))

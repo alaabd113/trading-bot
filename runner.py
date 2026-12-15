@@ -30,6 +30,7 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
     state = store.load()
     seen = set(state["seen"])
     out: dict = {"scan_at": store.now_iso(), "provider": providers.provider_name(), "symbols": {}, "signals": [], "errors": []}
+    last_bars: dict = dict(state.get("last_bars") or {})
 
     for symbol in symbols:
         try:
@@ -42,6 +43,7 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 "last_bar": candles[-1]["ts"],
                 "fresh_signals": len(fresh),
             }
+            last_bars[symbol] = candles[-1]["ts"]
             for sig in fresh:
                 entry = sig.as_dict()
                 if send:
@@ -58,6 +60,7 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
             out["symbols"][symbol] = {"error": message}
 
     state["seen"] = sorted(seen)
+    state["last_bars"] = last_bars
     state["last_scan"] = out["scan_at"]
     state["last_error"] = "; ".join(out["errors"]) or None
     store.save(state)

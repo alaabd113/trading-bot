@@ -76,19 +76,35 @@ def root() -> dict:
     }
 
 
+def _iso(ts: int | None) -> str | None:
+    if not ts:
+        return None
+    return datetime.fromtimestamp(int(ts), timezone.utc).isoformat(timespec="seconds")
+
+
 @app.get("/health")
 def health() -> JSONResponse:
     state = store.load()
+    now = datetime.now(timezone.utc)
+    bars = state.get("last_bars") or {}
+    newest = max(bars.values()) if bars else None
     body = {
         "status": "ok",
-        "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "time_utc": now.isoformat(timespec="seconds"),
         "provider": providers.provider_name(),
+        "provider_chain": providers.provider_chain(),
         "symbols": providers.symbols(),
         "scan_interval_minutes": INTERVAL_MINUTES,
         "telegram_configured": telegram.configured(),
+        "oanda_key_present": bool(os.environ.get("OANDA_API_TOKEN", "").strip()),
+        "oanda_env": (os.environ.get("OANDA_ENV", "practice") or "practice").strip().lower(),
+        "oanda_instruments": {s: providers.providers_oanda.resolved_instrument(s) for s in bars},
         "market_key_present": bool(os.environ.get("TWELVEDATA_API_KEY", "").strip()),
         "last_scan": state.get("last_scan"),
         "last_error": state.get("last_error"),
+        "last_bars": {s: _iso(t) for s, t in bars.items()},
+        "newest_bar_utc": _iso(newest),
+        "newest_bar_age_seconds": int(now.timestamp() - newest) if newest else None,
         "loop": _loop_state,
         "alerts_sent": len(state.get("log", [])),
     }
