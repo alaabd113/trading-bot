@@ -38,7 +38,7 @@ import runner
 import store
 import telegram
 
-VERSION = "2.2"
+VERSION = "2.3"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
@@ -198,6 +198,8 @@ def health() -> JSONResponse:
             "telegram_configured": telegram.configured(),
             "owner_chat_id_bound": telegram.owner_bound(),
             "owner_chat_source": telegram.owner_source(),
+            "owner_chat_id": telegram.owner_chat() or None,
+            "owner_chat_bound_since": telegram.owner_since(),
             "oanda_key_present": bool(os.environ.get("OANDA_API_TOKEN", "").strip()),
             "oanda_env": (os.environ.get("OANDA_ENV", "practice") or "practice").strip().lower(),
             "oanda_instruments": {
