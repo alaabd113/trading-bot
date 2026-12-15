@@ -83,12 +83,12 @@ def provider_chain() -> list[str]:
 
 
 def provider_name() -> str:
-    """The route in force: the forced one, else the one that last worked."""
+    """The route that actually served the last candles (a forced provider only decides who goes first)."""
+    if _LAST_OK:
+        return _LAST_OK
     forced = os.environ.get("MARKET_PROVIDER", "").strip().lower()
     if forced and forced != "auto":
         return forced
-    if _LAST_OK:
-        return _LAST_OK
     chain = provider_chain()
     return chain[0] if chain else "none"
 

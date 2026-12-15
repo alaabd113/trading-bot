@@ -12,7 +12,11 @@ services:
       - key: PYTHON_VERSION
         value: "3.12.6"
       - key: MARKET_PROVIDER
-        value: yahoo
+        value: auto
+      - key: OANDA_ENV
+        value: practice
+      - key: OANDA_API_TOKEN
+        sync: false          # set in the dashboard, never in the repo
       - key: SCAN_INTERVAL_MINUTES
         value: "5"
       - key: TELEGRAM_BOT_TOKEN
@@ -22,4 +26,4 @@ services:
       - key: TWELVEDATA_API_KEY
         sync: false          # optional: only to switch provider
       - key: ADMIN_TOKEN
-        sync: false          # optional: protects POST /scan
+        sync: false          # optional: protects POST-/scan
