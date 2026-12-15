@@ -1,13 +1,21 @@
 """Render web service for the MSNR FVG bot.
 
 Endpoints
-  GET  /health   -> liveness + what the loop is doing (never a secret)
-  POST /scan     -> scan right now, alert on anything new
+  GET  /health   -> liveness + what the loops are doing (never a secret)
+  POST /scan     -> scan right now, alert on anything new, close paper trades
   GET  /signals  -> the last alerts this instance sent
+  GET  /paper    -> the paper book: balance, stats, open and closed trades
+  GET  /market   -> trend, nearest support/resistance and last price now
   GET  /         -> one-line description
 
-The background loop scans every SCAN_INTERVAL_MINUTES (default 5) and sends a
-Telegram message for each new H1 FVG fill. It never trades: no MT5, no orders.
+Background work
+  * scan loop   - every SCAN_INTERVAL_MINUTES (5) it looks for H1 FVG fills,
+                  opens a paper trade per signal and closes the ones that hit.
+  * market loop - every MARKET_INTERVAL_MINUTES (120) it sends one short
+                  market read per symbol.
+  * poll loop   - long-polls Telegram for commands and button presses.
+
+It never trades: no MT5, no broker, no orders. Paper only.
 """
 
 from __future__ import annotations
@@ -20,21 +28,37 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 
+import bot
+import messages
+import paper
 import providers
 import runner
 import store
 import telegram
 
+VERSION = "2.0"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
+MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
 
-_loop_state: dict = {"running": False, "last_run": None, "last_error": None, "runs": 0}
+_loop_state: dict = {
+    "scan_running": False,
+    "scans": 0,
+    "last_run": None,
+    "last_error": None,
+    "market_runs": 0,
+    "last_market": None,
+    "last_market_error": None,
+    "poll_runs": 0,
+    "poll_error": None,
+    "last_command": None,
+}
 
 
-async def _loop() -> None:
+async def _scan_loop() -> None:
     await asyncio.sleep(STARTUP_DELAY_SECONDS)
     while True:
-        _loop_state["running"] = True
+        _loop_state["scan_running"] = True
         try:
             result = await asyncio.to_thread(runner.scan_once, None, True)
             _loop_state["last_run"] = result["scan_at"]
@@ -42,21 +66,71 @@ async def _loop() -> None:
         except Exception as exc:  # noqa: BLE001
             _loop_state["last_run"] = store.now_iso()
             _loop_state["last_error"] = f"{type(exc).__name__}: {exc}"
-        _loop_state["runs"] += 1
-        _loop_state["running"] = False
+        _loop_state["scans"] += 1
+        _loop_state["scan_running"] = False
         await asyncio.sleep(max(1, INTERVAL_MINUTES) * 60)
+
+
+def _seconds_to_next_slot(interval_minutes: int) -> float:
+    """Seconds until the next clock slot (120 -> the next even hour)."""
+    now = datetime.now(timezone.utc)
+    seconds_of_day = now.hour * 3600 + now.minute * 60 + now.second
+    step = max(15, interval_minutes) * 60
+    return max(30.0, step - (seconds_of_day % step))
+
+
+async def _market_loop() -> None:
+    await asyncio.sleep(STARTUP_DELAY_SECONDS)
+    while True:
+        await asyncio.sleep(_seconds_to_next_slot(MARKET_INTERVAL_MINUTES))
+        try:
+            rows = await asyncio.to_thread(runner.market_snapshot)
+            _loop_state["market_runs"] += 1
+            _loop_state["last_market"] = store.now_iso()
+            _loop_state["last_market_error"] = None
+            if telegram.configured():
+                for row in rows:
+                    await asyncio.to_thread(telegram.send, messages.market_message(row))
+        except Exception as exc:  # noqa: BLE001
+            _loop_state["last_market_error"] = f"{type(exc).__name__}: {exc}"
+
+
+async def _poll_loop() -> None:
+    if not telegram.configured():
+        return
+    await asyncio.to_thread(telegram.drop_webhook)
+    offset = int(store.kv_get("tg_offset") or 0)
+    while True:
+        try:
+            updates = await asyncio.to_thread(telegram.get_updates, offset, 25)
+            for update in updates:
+                offset = max(offset, int(update.get("update_id") or 0) + 1)
+                result = await asyncio.to_thread(bot.handle_update, update)
+                _loop_state["last_command"] = {"at": store.now_iso(), "result": result}
+            if updates:
+                await asyncio.to_thread(store.kv_set, "tg_offset", offset)
+                _loop_state["poll_runs"] += 1
+                _loop_state["poll_error"] = None
+        except Exception as exc:  # noqa: BLE001
+            _loop_state["poll_error"] = f"{type(exc).__name__}: {exc}"
+            await asyncio.sleep(5)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(_loop())
+    tasks = [
+        asyncio.create_task(_scan_loop()),
+        asyncio.create_task(_market_loop()),
+        asyncio.create_task(_poll_loop()),
+    ]
     try:
         yield
     finally:
-        task.cancel()
+        for task in tasks:
+            task.cancel()
 
 
-app = FastAPI(title="MSNR FVG bot", lifespan=lifespan)
+app = FastAPI(title="MSNR FVG bot", version=VERSION, lifespan=lifespan)
 
 
 def _admin_ok(token: str | None) -> None:
@@ -65,49 +139,49 @@ def _admin_ok(token: str | None) -> None:
         raise HTTPException(status_code=401, detail="bad or missing X-Admin-Token")
 
 
-@app.get("/")
-def root() -> dict:
-    return {
-        "service": "MSNR FVG bot",
-        "rule": "H1 FVG: mid-gap entry, 0.25 ATR stop behind the gap, 2R target",
-        "scan_interval_minutes": INTERVAL_MINUTES,
-        "never_trades": True,
-        "endpoints": ["/health", "/scan", "/signals"],
-    }
-
-
 def _iso(ts: int | None) -> str | None:
     if not ts:
         return None
     return datetime.fromtimestamp(int(ts), timezone.utc).isoformat(timespec="seconds")
 
 
+@app.get("/")
+def root() -> dict:
+    return {
+        "service": "MSNR FVG bot",
+        "version": VERSION,
+        "rule": "H1 FVG: mid-gap entry, 0.25 ATR stop behind the gap, 2R target",
+        "scan_interval_minutes": INTERVAL_MINUTES,
+        "market_interval_minutes": MARKET_INTERVAL_MINUTES,
+        "paper_start_balance": paper.START_BALANCE,
+        "never_trades": True,
+        "endpoints": ["/health", "/scan", "/signals", "/paper", "/market"],
+    }
+
+
 @app.get("/health")
 def health() -> JSONResponse:
+    snapshot = runner.status_snapshot(_loop_state)
     state = store.load()
-    now = datetime.now(timezone.utc)
     bars = state.get("last_bars") or {}
-    newest = max(bars.values()) if bars else None
-    body = {
-        "status": "ok",
-        "time_utc": now.isoformat(timespec="seconds"),
-        "provider": providers.provider_name(),
-        "provider_chain": providers.provider_chain(),
-        "symbols": providers.symbols(),
-        "scan_interval_minutes": INTERVAL_MINUTES,
-        "telegram_configured": telegram.configured(),
-        "oanda_key_present": bool(os.environ.get("OANDA_API_TOKEN", "").strip()),
-        "oanda_env": (os.environ.get("OANDA_ENV", "practice") or "practice").strip().lower(),
-        "oanda_instruments": {s: providers.providers_oanda.resolved_instrument(s) for s in bars},
-        "market_key_present": bool(os.environ.get("TWELVEDATA_API_KEY", "").strip()),
-        "last_scan": state.get("last_scan"),
-        "last_error": state.get("last_error"),
-        "last_bars": {s: _iso(t) for s, t in bars.items()},
-        "newest_bar_utc": _iso(newest),
-        "newest_bar_age_seconds": int(now.timestamp() - newest) if newest else None,
-        "loop": _loop_state,
-        "alerts_sent": len(state.get("log", [])),
-    }
+    body = dict(snapshot)
+    body.update(
+        {
+            "status": "ok",
+            "version": VERSION,
+            "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "scan_interval_minutes": INTERVAL_MINUTES,
+            "market_interval_minutes": MARKET_INTERVAL_MINUTES,
+            "oanda_key_present": bool(os.environ.get("OANDA_API_TOKEN", "").strip()),
+            "oanda_env": (os.environ.get("OANDA_ENV", "practice") or "practice").strip().lower(),
+            "oanda_instruments": {
+                s: providers.providers_oanda.resolved_instrument(s) for s in bars
+            },
+            "market_key_present": bool(os.environ.get("TWELVEDATA_API_KEY", "").strip()),
+            "last_bars": {s: _iso(t) for s, t in bars.items()},
+            "newest_bar_utc": _iso(max(bars.values())) if bars else None,
+        }
+    )
     return JSONResponse(body)
 
 
@@ -126,4 +200,51 @@ async def scan_now_get(x_admin_token: str | None = Header(default=None)) -> JSON
 @app.get("/signals")
 def signals(limit: int = 20) -> dict:
     state = store.load()
-    return {"count": len(state.get("log", [])), "signals": state.get("log", [])[-max(1, min(limit, 200)) :]}
+    log = state.get("log") or []
+    return {"count": len(log), "signals": log[-max(1, min(limit, 200)):]}
+
+
+@app.get("/paper")
+def paper_state(limit: int = 10) -> dict:
+    book = paper.load()
+    stats = paper.stats(book)
+    return {
+        "balance": stats["balance"],
+        "start_balance": stats["start_balance"],
+        "net": stats["net"],
+        "closed": stats["closed"],
+        "open": stats["open"],
+        "wins": stats["wins"],
+        "losses": stats["losses"],
+        "win_rate": stats["win_rate"],
+        "total_r": stats["total_r"],
+        "curve": stats["curve"][-20:],
+        "open_trades": paper.open_trades(book),
+        "last_trades": paper.last_trades(book, max(1, min(limit, 50))),
+        "reset_on_redeploy": os.environ.get("DATA_DIR", "data") == "data",
+    }
+
+
+@app.get("/market")
+async def market_now() -> dict:
+    rows = await asyncio.to_thread(runner.market_snapshot)
+    out = {
+        "at": store.now_iso(),
+        "count": len(rows),
+        "market": rows,
+    }
+    if not rows:
+        out["error"] = (store.load().get("last_error") or "no candles")
+    return out
+
+
+@app.get("/bot")
+def bot_state() -> dict:
+    """What the poller has seen; no token, no chat id."""
+    return {
+        "telegram_configured": telegram.configured(),
+        "offset": store.kv_get("tg_offset"),
+        "last_command": _loop_state.get("last_command"),
+        "poll_runs": _loop_state.get("poll_runs"),
+        "poll_error": _loop_state.get("poll_error"),
+    }
