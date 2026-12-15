@@ -1,10 +1,10 @@
 # msnr-fvg-bot
 
 بوت تلغرام لنظام **H1 FVG** — يفحص الأسواق، يبعت إشارات عربية منظّمة، ويدير
-**محفظة ورقية** تبدأ من 1 000 $. لا يتصل بأي وسيط ولا يفتح صفقة حقيقية.
+**محفظة ورقية** تبدأ من 1,000 $. لا يتصل بأي وسيط ولا يفتح صفقة حقيقية.
 
 Telegram bot for the H1 FVG rule set the shadow tests left positive: it scans,
-alerts in Arabic, and runs a paper book from 1 000 USD. It never trades.
+alerts in Arabic, and runs a paper book from 1,000 USD. It never trades.
 
 ## القاعدة / The rule
 
@@ -34,30 +34,47 @@ width filter, 2R.
 | `GET /paper` | the paper book: balance, win rate, total R, open trades, curve |
 | `GET /market` | trend, nearest support/resistance and last price per symbol |
 | `GET /bot` | what the Telegram poller has seen (no token, no chat id) |
+| `GET /preview` | the three owner screens (menu, market, wallet) rendered from live data, sent nowhere |
+| `GET /selftest` | send menu + market + wallet to the bound owner chat and report each result |
 
 ## أوامر البوت / Bot commands
 
-`/start` · `/menu` — قائمة بأزرار: 📊 فحص الآن · 📈 وضع السوق · 💰 المحفظة · 📜 آخر الصفقات · ⚙️ الحالة
+`/start` · `/menu` — قائمة بأزرار في سطرين: 📊 فحص · 📈 السوق · 💰 المحفظة · 📜 الصفقات · ⚙️ الحالة
 `/scan` · `/market` · `/balance` (أو `/paper`) · `/trades` · `/status`
 
-كل تنبيه إشارة يجي معه زرّان: **✅ تفاصيل** و **📉 إغلاق/تجاهل**.
-«إغلاق/تجاهل» يقفل الصفقة الورقية بسعر السوق الحالي إذا كانت مفتوحة، وإذا كانت
+كل تنبيه إشارة يجي معه زرّان: **✅ تفاصيل** و **📉 تجاهل**.
+«تجاهل» يقفل الصفقة الورقية بسعر السوق الحالي إذا كانت مفتوحة، وإذا كانت
 مغلقة يعلّم الإشارة كمتجاهلة. كل ضغطة زر تُجاب بـ `answerCallbackQuery`.
+
+## قواعد الرسائل / Message rules
+
+كل رسالة تُبنى بقالب واحد: عنوان عريض مع إيموجي، سطر فارغ، حقل في كل سطر
+(«اسم الحقل: قيمة»)، سطر فارغ، وسطر ختامي قصير بـ `<i>`.
+HTML فقط (`<b>`, `<i>`, `<code>`) — بلا Markdown، وبلا خطوط فاصلة طويلة.
+
+- **الاتجاه (bidi):** كل رقم أو رمز لاتيني داخل جملة عربية يُغلَّف بعلامة عزل
+  LTR (`U+2066 … U+2069`)، داخل `<code>` إذا كان قيمة. هذا يمنع انقلاب
+  `2R` و`XAU/USD` و`3,704.14`.
+- **الأرقام:** أرقام لاتينية فقط، فاصلة للآلاف، وعدد الخانات العشرية الخاص
+  بالرمز (2 للذهب، 3 للين، 5 للكيبل) — `3,704.14` لا `3 704` ولا `٣٧٠٤`.
+- **الأزرار:** نص قصير (18 حرفاً كحد أقصى) في سطرين كحد أقصى.
+- `test_local.py` يفحص كل قالب: لا أرقام هندية، كل رمز لاتيني داخل عزل،
+  وسوم HTML متوازنة، فاصلة الآلاف، وطول الأسطر.
 
 ## المحفظة الورقية / Paper book
 
-- تبدأ من `PAPER_START_BALANCE` (1 000 $) وتخاطر `PAPER_RISK_PCT` (1%) من الرصيد الحالي في كل صفقة.
+- تبدأ من `PAPER_START_BALANCE` (1,000 $) وتخاطر `PAPER_RISK_PCT` (1%) من الرصيد الحالي في كل صفقة.
 - الحجم يُحسب من مسافة الوقف، ويُعرض ما يعادلها بلوت الذهب (0.01 لوت ذهب = 1 أونصة).
 - كل إشارة تفتح صفقة مرة واحدة؛ عند لمس الوقف أو الهدف تُقفل، يُحدَّث الرصيد، وتُرسل رسالة فيها:
   الرمز، الاتجاه، الدخول، الخروج، الربح/الخسارة بالدولار، R، الرصيد بعده، ونسبة النجاح.
 - إذا لمست شمعة واحدة الوقف والهدف معاً، يُحسب الوقف أولاً (كما في الاختبارات).
 - الحالة في `data/paper.json`. على خطة Render المجانية القرص غير دائم: بعد كل نشر
-  تبدأ المحفظة من 1 000 من جديد. `PAPER_RESET=1` يصفّرها على أي حال.
+  تبدأ المحفظة من 1,000 من جديد. `PAPER_RESET=1` يصفّرها على أي حال.
 
 ## الحلقات / Loops inside the service
 
 - **scan** كل `SCAN_INTERVAL_MINUTES` (5): فحص H1، إشارات جديدة، إقفال الصفقات الملموسة.
-- **market** كل `MARKET_INTERVAL_MINUTES` (120)، على الساعات الزوجية: رسالة قصيرة لكل رمز.
+- **market** كل `MARKET_INTERVAL_MINUTES` (120)، على الساعات الزوجية: رسالة واحدة، سطر لكل رمز.
 - **poll** long-polling لتلغرام: أوامر وأزرار. يتوقف بهدوء إذا لم يكن التوكن مضبوطاً.
 
 ## التشغيل / Run
@@ -86,5 +103,5 @@ The service redeploys on every commit to `main`.
 ## الاختبار / Tests
 
 ```bash
-python test_local.py    # 74 checks, synthetic candles, no network
+python test_local.py    # 124 checks, synthetic candles, no network
 ```

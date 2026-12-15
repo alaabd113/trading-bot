@@ -38,7 +38,7 @@ import runner
 import store
 import telegram
 
-VERSION = "2.1"
+VERSION = "2.2"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
@@ -93,8 +93,9 @@ async def _market_loop() -> None:
             _loop_state["last_market"] = store.now_iso()
             _loop_state["last_market_error"] = None
             if telegram.configured():
-                for row in rows:
-                    await asyncio.to_thread(telegram.send, messages.market_message(row))
+                await asyncio.to_thread(
+                    telegram.send, messages.market_digest(rows), messages.menu_keyboard()
+                )
         except Exception as exc:  # noqa: BLE001
             _loop_state["last_market_error"] = f"{type(exc).__name__}: {exc}"
 
@@ -168,7 +169,15 @@ def root() -> dict:
         "market_interval_minutes": MARKET_INTERVAL_MINUTES,
         "paper_start_balance": paper.START_BALANCE,
         "never_trades": True,
-        "endpoints": ["/health", "/scan", "/signals", "/paper", "/market"],
+        "endpoints": [
+            "/health",
+            "/scan",
+            "/signals",
+            "/paper",
+            "/market",
+            "/preview",
+            "/selftest",
+        ],
     }
 
 
@@ -269,3 +278,57 @@ def bot_state() -> dict:
         "last_poll": _loop_state.get("last_poll"),
         "poll_error": _loop_state.get("poll_error"),
     }
+
+
+@app.get("/preview")
+async def preview() -> JSONResponse:
+    """The three owner screens as they will arrive, rendered from live data."""
+    rows = await asyncio.to_thread(runner.market_snapshot)
+    stats = paper.stats(paper.load())
+    return JSONResponse(
+        {
+            "version": VERSION,
+            "at": store.now_iso(),
+            "menu": messages.welcome(),
+            "market": messages.market_digest(rows),
+            "balance": messages.balance_message(stats),
+        }
+    )
+
+
+@app.get("/selftest")
+async def selftest() -> JSONResponse:
+    """Send menu + market + wallet to the bound owner chat and report each result."""
+    if not telegram.configured():
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "version": VERSION,
+                "error": "telegram_not_configured",
+                "detail": "no token, or no owner chat bound yet (send /start to the bot)",
+            },
+        )
+    rows = await asyncio.to_thread(runner.market_snapshot)
+    stats = paper.stats(paper.load())
+    screens = [
+        ("menu", messages.welcome(), messages.menu_keyboard()),
+        ("market", messages.market_digest(rows), None),
+        ("balance", messages.balance_message(stats), None),
+    ]
+    results: list[dict] = []
+    for screen, text, keyboard in screens:
+        ok, detail = await asyncio.to_thread(telegram.send, text, keyboard)
+        results.append(
+            {"screen": screen, "sent": bool(ok), "detail": detail, "chars": len(text)}
+        )
+    body = {
+        "ok": all(item["sent"] for item in results),
+        "version": VERSION,
+        "at": store.now_iso(),
+        "owner_chat_source": telegram.owner_source(),
+        "sent": results,
+    }
+    if not body["ok"]:
+        body["error"] = next(item["detail"] for item in results if not item["sent"])
+    return JSONResponse(body)
