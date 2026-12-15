@@ -1,84 +1,227 @@
-"""Every word the bot sends, in Arabic, as short HTML blocks.
+"""كل كلمة يرسلها البوت: HTML قصير، أرقام لاتينية معزولة LTR.
 
-Telegram renders ``parse_mode=HTML``: <b>, <i>, <code> only. Each message
-opens with a bold title and keeps one fact per line, so it reads on a phone.
-All dynamic text is escaped; all numbers come from the caller.
+Telegram renders ``parse_mode=HTML``: <b>, <i>, <code> only — never Markdown.
+Every message is one block: a bold title with an emoji, a blank line, one fact
+per line as "اسم الحقل: قيمة", a blank line, and one short italic closing line.
+
+Bidi: Arabic is right-to-left, so a bare number or Latin token inside an Arabic
+line can jump ("2R" reads as "R2", "3,704.14" loses its point). Every such token
+is therefore wrapped in a left-to-right isolate, U+2066 … U+2069, inside <code>
+where it stands as a value — both stop the reordering.
+
+Numbers: Latin digits only (0-9), always a comma for thousands, always the
+instrument's own decimal count (2 for gold, 3 for USD/JPY, 5 for GBP/USD), so
+3,704.14 never appears as 3 704 or ٣٧٠٤.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+import os
+from datetime import datetime, timezone
 from html import escape
 from zoneinfo import ZoneInfo
 
 BERLIN = ZoneInfo("Europe/Berlin")
 
-NAMES = {
-    "XAUUSD": "الذهب XAUUSD",
-    "BTCUSD": "بيتكوين BTCUSD",
-    "USDJPY": "دولار/ين USDJPY",
-    "GBPUSD": "كيبل GBPUSD",
-    "US100": "ناسداك US100",
+FSI = "\u2066"  # left-to-right isolate
+PDI = "\u2069"  # pop directional isolate
+
+LABELS = {
+    "XAUUSD": "الذهب",
+    "BTCUSD": "بيتكوين",
+    "USDJPY": "الدولار/ين",
+    "GBPUSD": "الكيبل",
+    "US100": "الناسداك",
+}
+
+CODES = {
+    "XAUUSD": "XAU/USD",
+    "BTCUSD": "BTC/USD",
+    "USDJPY": "USD/JPY",
+    "GBPUSD": "GBP/USD",
+    "US100": "US100",
 }
 
 DECIMALS = {"USDJPY": 3, "GBPUSD": 5, "BTCUSD": 1, "US100": 1, "XAUUSD": 2}
 
-TREND = {
-    "up": "صاعد ⬆️",
-    "down": "هابط ⬇️",
-    "range": "عرضي ➡️",
-}
+TREND = {"up": "صاعد ⬆️", "down": "هابط ⬇️", "range": "عرضي ➡️"}
 
-SIDE = {"buy": "شراء 🟢", "sell": "بيع 🔴"}
+SIDE = {"buy": "⬆️ شراء", "sell": "⬇️ بيع"}
+
+SPARK = "▁▂▃▅▇"
+
+SESSIONS = (
+    (0, 7, "طوكيو"),
+    (7, 12, "لندن"),
+    (12, 16, "لندن/نيويورك"),
+    (16, 21, "نيويورك"),
+    (21, 24, "سيدني"),
+)
 
 
-def name(symbol: str) -> str:
-    return escape(NAMES.get(symbol, symbol))
+# --------------------------------------------------------------------------- bidi + numbers
+
+
+def iso(text) -> str:
+    """A Latin or numeric token, isolated so the Arabic line keeps its order."""
+    return f"{FSI}{escape(str(text))}{PDI}"
+
+
+def code(text) -> str:
+    """The same token as a monospace value: LTR for Telegram, isolated too."""
+    return f"<code>{iso(text)}</code>"
+
+
+def number(value: float, decimals: int = 2) -> str:
+    return f"{float(value):,.{decimals}f}"
+
+
+def price_text(value: float, symbol: str) -> str:
+    return number(value, DECIMALS.get(symbol, 2))
 
 
 def price(value: float, symbol: str) -> str:
-    decimals = DECIMALS.get(symbol, 2)
-    return f"{value:,.{decimals}f}".replace(",", " ")
+    return code(price_text(value, symbol))
 
 
 def usd(value: float) -> str:
-    return f"{value:,.2f}".replace(",", " ")
+    return number(value, 2)
 
 
 def signed_usd(value: float) -> str:
-    return f"{'+' if value >= 0 else '-'}{usd(abs(value))}"
+    value = float(value)
+    return f"{'+' if value >= 0 else '-'}{number(abs(value), 2)}"
 
 
 def signed(value: float, decimals: int = 2) -> str:
-    return f"{'+' if value >= 0 else '-'}{abs(value):.{decimals}f}"
+    value = float(value)
+    return f"{'+' if value >= 0 else '-'}{abs(value):,.{decimals}f}"
 
 
-def when(ts: int | None) -> str:
-    if not ts:
-        return "-"
-    return datetime.fromtimestamp(int(ts), tz=BERLIN).strftime("%d/%m %H:%M")
+def money(value: float) -> str:
+    return code(f"{usd(value)} $")
 
 
-def hhmm(ts: int | None) -> str:
-    if not ts:
-        return "-"
-    return datetime.fromtimestamp(int(ts), tz=BERLIN).strftime("%H:%M")
+def signed_money(value: float) -> str:
+    return code(f"{signed_usd(value)} $")
+
+
+def percent(part: int, whole: int) -> str:
+    rate = (100.0 * float(part) / float(whole)) if whole else 0.0
+    return f"{rate:.0f}% ({part}/{whole})"
+
+
+def _ts(value) -> int | None:
+    """An epoch second from an int, or from an ISO string a caller stored."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, str):
+        try:
+            return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _dt(ts) -> datetime | None:
+    moment = _ts(ts)
+    if moment is None:
+        return None
+    try:
+        return datetime.fromtimestamp(moment, tz=BERLIN)
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def stamp(value) -> str:
+    """A stored time (ISO or epoch) as "15/12 06:27" in the owner's zone."""
+    moment = _dt(value)
+    if moment:
+        return moment.strftime("%d/%m %H:%M")
+    return str(value or "—")[:24]
+
+
+def when(ts) -> str:
+    moment = _dt(ts)
+    return moment.strftime("%d/%m %H:%M") if moment else "—"
+
+
+def hhmm(ts) -> str:
+    moment = _dt(ts)
+    return moment.strftime("%H:%M") if moment else "—"
+
+
+def session(ts) -> str:
+    """The trading session a UTC hour falls in; Berlin time is shown beside it."""
+    moment = _ts(ts)
+    if moment is None:
+        return "—"
+    try:
+        hour = datetime.fromtimestamp(moment, tz=timezone.utc).hour
+    except (ValueError, OSError, OverflowError):
+        return "—"
+    for start, end, label in SESSIONS:
+        if start <= hour < end:
+            return label
+    return "طوكيو"
+
+
+def sparkline(values: list[float]) -> str:
+    """▁▂▃▅▇ across the balance curve: five steps, low to high."""
+    points = [float(v) for v in values if v is not None]
+    if not points:
+        return ""
+    low = min(points)
+    high = max(points)
+    if high <= low:
+        return SPARK[0] * len(points)
+    out = []
+    for value in points:
+        step = int(round((value - low) / (high - low) * (len(SPARK) - 1)))
+        out.append(SPARK[max(0, min(len(SPARK) - 1, step))])
+    return "".join(out)
+
+
+def name(symbol: str) -> str:
+    """Arabic label plus the Latin pair, ready for an HTML line."""
+    mark = code(CODES.get(symbol, symbol))
+    label = LABELS.get(symbol)
+    return f"{label} {mark}" if label else mark
+
+
+def _env_int(key: str, default: int) -> int:
+    try:
+        return max(1, int(float(os.environ.get(key, "") or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def block(title: str, fields: list[str], note: str | None = None) -> str:
+    """title / blank / one field per line / blank / one short closing line."""
+    text = f"{title}\n\n" + "\n".join(fields)
+    if note:
+        text += f"\n\n{note}"
+    return text
 
 
 # --------------------------------------------------------------------------- keyboards
 
 
 def menu_keyboard() -> list[list[dict]]:
+    """Two rows at most, every label 18 characters or fewer."""
     return [
         [
-            {"text": "📊 فحص الآن", "callback_data": "menu:scan"},
-            {"text": "📈 وضع السوق", "callback_data": "menu:market"},
+            {"text": "📊 فحص", "callback_data": "menu:scan"},
+            {"text": "📈 السوق", "callback_data": "menu:market"},
+            {"text": "💰 المحفظة", "callback_data": "menu:balance"},
         ],
         [
-            {"text": "💰 المحفظة", "callback_data": "menu:balance"},
-            {"text": "📜 آخر الصفقات", "callback_data": "menu:trades"},
+            {"text": "📜 الصفقات", "callback_data": "menu:trades"},
+            {"text": "⚙️ الحالة", "callback_data": "menu:status"},
         ],
-        [{"text": "⚙️ الحالة", "callback_data": "menu:status"}],
     ]
 
 
@@ -86,7 +229,7 @@ def signal_keyboard(key: str) -> list[list[dict]]:
     return [
         [
             {"text": "✅ تفاصيل", "callback_data": f"sig:d:{key}"[:64]},
-            {"text": "📉 إغلاق/تجاهل", "callback_data": f"sig:x:{key}"[:64]},
+            {"text": "📉 تجاهل", "callback_data": f"sig:x:{key}"[:64]},
         ]
     ]
 
@@ -95,193 +238,249 @@ def signal_keyboard(key: str) -> list[list[dict]]:
 
 
 def welcome() -> str:
-    return (
-        "🤖 <b>بوت التداول MSNR</b>\n"
-        "━━━━━━━━━━━━\n"
-        "📌 نظام H1 FVG — دخول منتصف الفجوة\n"
-        "🎯 هدف 2R ووقف خلف الفجوة\n"
-        "💼 محفظة ورقية تبدأ من 1 000 $ (مخاطرة 1% لكل صفقة)\n"
-        "⏱️ فحص كل 5 دقائق · تحليل السوق كل ساعتين\n"
-        "⚠️ ورقي فقط — لا يتصل بأي وسيط"
+    scan = _env_int("SCAN_INTERVAL_MINUTES", 5)
+    market = _env_int("MARKET_INTERVAL_MINUTES", 120)
+    market_text = "ساعتين" if market == 120 else f"{code(market)} دقيقة"
+    return block(
+        f"🤖 <b>بوت التداول {code('MSNR')}</b>",
+        [
+            f"النظام: {code('H1 FVG')} — دخول منتصف الفجوة",
+            f"الهدف: {code('2R')} · الوقف خلف الفجوة",
+            f"المحفظة: ورقية تبدأ من {money(1000)}",
+            f"الفحص: كل {code(scan)} دقيقة · السوق كل {market_text}",
+        ],
+        f"<i>ورقي فقط — لا يتصل بأي وسيط</i>",
     )
 
 
 def signal_message(sig, trade: dict | None = None) -> str:
-    lines = [
-        f"{'🟢' if sig.direction == 'buy' else '🔴'} <b>إشارة {'شراء' if sig.direction == 'buy' else 'بيع'} — {name(sig.symbol)}</b>",
-        "━━━━━━━━━━━━",
-        f"💵 الدخول: <b>{price(sig.entry, sig.symbol)}</b>",
-        f"🛑 الوقف: {price(sig.stop, sig.symbol)}",
-        f"🎯 الهدف: {price(sig.target, sig.symbol)} <i>(2R)</i>",
-        f"📐 الفجوة: {price(sig.gap_low, sig.symbol)} – {price(sig.gap_high, sig.symbol)}",
+    symbol = sig.symbol
+    fields = [
+        f"الاتجاه: {SIDE.get(sig.direction, sig.direction)}",
+        f"الدخول: {price(sig.entry, symbol)}",
+        f"الوقف: {price(sig.stop, symbol)}",
+        f"الهدف: {price(sig.target, symbol)} · {code('2R')}",
+        f"المخاطرة: {price(sig.risk, symbol)}",
+        f"الجلسة/الوقت: {session(sig.fill_time)} · {code(when(sig.fill_time))} برلين",
     ]
     if trade:
-        lines.append(
-            f"💼 ورقي: صفقة #{trade['id']} · {trade['gold_lot']:.3f} لوت ذهب مكافئ"
-        )
+        lot = code(f"{float(trade['gold_lot']):.3f}")
+        note = f"<i>ورقي: صفقة {code('#' + str(trade['id']))} · {lot} لوت ذهب مكافئ</i>"
     else:
-        lines.append("💼 ورقي: لم تُفتح (صفقة مكررة)")
-    lines.append(f"⏱️ {when(sig.fill_time)} برلين · H1")
-    return "\n".join(lines)
+        note = "<i>ورقي: لم تُفتح — إشارة مكررة</i>"
+    return block(f"🎯 <b>إشارة جديدة — {name(symbol)}</b>", fields, note)
 
 
 def close_message(trade: dict, stats: dict | None = None) -> str:
-    pnl = trade.get("pnl") or 0.0
-    win = pnl > 0
-    icon = "✅" if win else ("➖" if pnl == 0 else "❌")
+    pnl = float(trade.get("pnl") or 0.0)
+    if pnl > 0:
+        head = "✅ ربح"
+    elif pnl < 0:
+        head = "🔴 خسارة"
+    else:
+        head = "➖ تعادل"
     reason = {"target": "هدف", "stop": "وقف", "manual": "إغلاق يدوي"}.get(
         trade.get("reason") or "", "إغلاق"
     )
-    lines = [
-        f"{icon} <b>إغلاق صفقة ورقية — {name(trade['symbol'])}</b>",
-        "━━━━━━━━━━━━",
-        f"➡️ الاتجاه: {SIDE.get(trade['direction'], trade['direction'])}",
-        f"💵 الدخول: {price(trade['entry'], trade['symbol'])}",
-        f"🏁 الخروج: {price(trade['exit'], trade['symbol'])} <i>({reason})</i>",
-        f"💰 النتيجة: <b>{signed_usd(pnl)} $</b> · {signed(trade.get('r') or 0.0)}R",
-        f"🏦 الرصيد: <b>{usd(trade.get('balance_after') or 0.0)} $</b>",
+    symbol = trade["symbol"]
+    fields = [
+        f"الاتجاه: {SIDE.get(trade['direction'], trade['direction'])}",
+        f"الدخول: {price(trade['entry'], symbol)}",
+        f"الخروج: {price(trade['exit'], symbol)} · {reason}",
+        f"الربح: {signed_money(pnl)}",
+        f"المضاعف: {code(signed(trade.get('r') or 0.0) + 'R')}",
+        f"الرصيد: {money(trade.get('balance_after') or 0.0)}",
     ]
     if stats:
-        lines.append(
-            f"📊 نسبة النجاح: {stats['win_rate']:.0f}% ({stats['wins']}/{stats['closed']})"
-        )
-    return "\n".join(lines)
+        fields.append(f"نسبة النجاح: {code(percent(stats['wins'], stats['closed']))}")
+    return block(
+        f"<b>{head} — {name(symbol)}</b>",
+        fields,
+        f"<i>{code('H1 FVG')} · ورقي فقط</i>",
+    )
 
 
 def market_message(row: dict) -> str:
-    return "\n".join(
+    symbol = row["symbol"]
+    return block(
+        f"📈 <b>وضع السوق — {name(symbol)}</b>",
         [
-            f"📈 <b>وضع السوق — {name(row['symbol'])}</b>",
-            "━━━━━━━━━━━━",
-            f"➡️ الاتجاه: {TREND.get(row['trend'], row['trend'])}",
-            f"💰 آخر سعر: <b>{price(row['price'], row['symbol'])}</b>",
-            f"🔼 أقرب مقاومة: {price(row['resistance'], row['symbol'])}",
-            f"🔽 أقرب دعم: {price(row['support'], row['symbol'])}",
-            f"📏 EMA20: {price(row['ema'], row['symbol'])}",
-            f"⏱️ H1 · {hhmm(row['at'])} برلين · {row['bars']} شمعة",
-        ]
+            f"الاتجاه: {TREND.get(row['trend'], row['trend'])}",
+            f"السعر: {price(row['price'], symbol)}",
+            f"الدعم: {price(row['support'], symbol)}",
+            f"المقاومة: {price(row['resistance'], symbol)}",
+            f"المتوسط {code('EMA20')}: {price(row['ema'], symbol)}",
+        ],
+        f"<i>{code('H1')} · {code(hhmm(row['at']))} برلين · {code(row['bars'])} شمعة</i>",
     )
 
 
 def market_digest(rows: list[dict]) -> str:
-    lines = ["📊 <b>وضع السوق الآن — H1</b>", "━━━━━━━━━━━━"]
+    """One line per symbol: code — trend — price — support/resistance."""
+    fields: list[str] = []
     for row in rows:
-        lines.append(
-            f"{TREND.get(row['trend'], row['trend']).split()[0]} "
-            f"<b>{name(row['symbol'])}</b> · {price(row['price'], row['symbol'])}\n"
-            f"   دعم {price(row['support'], row['symbol'])} · مقاومة {price(row['resistance'], row['symbol'])}"
+        symbol = row["symbol"]
+        fields.append(
+            f"{iso(CODES.get(symbol, symbol))} — {TREND.get(row['trend'], row['trend'])} — "
+            f"{iso(price_text(row['price'], symbol))} — "
+            f"دعم {iso(price_text(row['support'], symbol))} / "
+            f"مقاومة {iso(price_text(row['resistance'], symbol))}"
         )
-    if not rows:
-        lines.append("لا بيانات متاحة الآن")
-    return "\n".join(lines)
+    if not fields:
+        fields = ["لا بيانات متاحة الآن"]
+    stamp = hhmm(rows[0]["at"]) if rows else hhmm(None)
+    return block(
+        f"📊 <b>وضع السوق الآن — {code('H1')}</b>",
+        fields,
+        f"<i>{code(stamp)} برلين · تحديث كل ساعتين</i>",
+    )
 
 
 def balance_message(stats: dict) -> str:
-    best = stats.get("best")
-    worst = stats.get("worst")
-    curve = stats.get("curve") or []
-    lines = [
-        "💰 <b>المحفظة الورقية</b>",
-        "━━━━━━━━━━━━",
-        f"🏦 الرصيد: <b>{usd(stats['balance'])} $</b>",
-        f"📈 صافي: {signed_usd(stats['net'])} $ من {usd(stats['start_balance'])} $",
-        f"📊 الصفقات: {stats['closed']} مغلقة · {stats['open']} مفتوحة",
-        f"✅ نسبة النجاح: {stats['win_rate']:.0f}% ({stats['wins']}/{stats['closed']})",
-        f"⚖️ مجموع R: {signed(stats['total_r'])}R",
+    best = stats.get("best") or {}
+    worst = stats.get("worst") or {}
+    curve = [float(v) for v in (stats.get("curve") or [])][-12:]
+    wins = stats["wins"]
+    losses = stats["losses"]
+    fields = [
+        f"الرصيد: {money(stats['balance'])}",
+        f"الصافي: {signed_money(stats['net'])} من {money(stats['start_balance'])}",
+        f"الصفقات: {code(stats['closed'])} مغلقة · {code(stats['open'])} مفتوحة",
+        f"الفوز/الخسارة: {code(f'{wins} / {losses}')}",
+        f"نسبة النجاح: {code(percent(stats['wins'], stats['closed']))}",
+        f"مجموع {code('R')}: {code(signed(stats['total_r']) + 'R')}",
     ]
     if best:
-        lines.append(f"🏆 أفضل صفقة: {signed_usd(best['pnl'] or 0.0)} $ ({name(best['symbol'])})")
+        fields.append(
+            f"أفضل صفقة: {signed_money(best.get('pnl') or 0.0)} ({name(best['symbol'])})"
+        )
     if worst:
-        lines.append(f"🚨 أسوأ صفقة: {signed_usd(worst['pnl'] or 0.0)} $ ({name(worst['symbol'])})")
+        fields.append(
+            f"أسوأ صفقة: {signed_money(worst.get('pnl') or 0.0)} ({name(worst['symbol'])})"
+        )
     if curve:
-        lines.append("📉 المنحنى: " + " ← ".join(usd(v) for v in curve[-10:]))
-    return "\n".join(lines)
+        fields.append(f"المنحنى: <code>{iso(sparkline(curve))}</code>")
+    return block(
+        "💰 <b>المحفظة الورقية</b>",
+        fields,
+        "<i>ورقي فقط — لا أوامر حقيقية</i>",
+    )
 
 
 def trades_message(trades: list[dict]) -> str:
     if not trades:
-        return "📜 <b>آخر الصفقات</b>\n—\nلا صفقات مغلقة بعد"
-    lines = ["📜 <b>آخر 10 صفقات ورقية</b>", "━━━━━━━━━━━━"]
-    for t in trades:
-        icon = "🟢" if (t.get("pnl") or 0) > 0 else "🔴"
-        lines.append(
-            f"{icon} <b>{name(t['symbol'])}</b> {t['direction'] == 'buy' and 'شراء' or 'بيع'}\n"
-            f"   {price(t['entry'], t['symbol'])} → {price(t['exit'], t['symbol'])} · "
-            f"{signed_usd(t.get('pnl') or 0.0)} $ · {signed(t.get('r') or 0.0)}R · "
-            f"رصيد {usd(t.get('balance_after') or 0.0)} $"
+        return block("📜 <b>آخر الصفقات</b>", ["لا صفقات مغلقة بعد"], "<i>سيظهر أول إغلاق هنا</i>")
+    fields = []
+    for trade in trades:
+        symbol = trade["symbol"]
+        icon = "🟢" if (trade.get("pnl") or 0) > 0 else "🔴"
+        fields.append(
+            f"{icon} {name(symbol)} {SIDE.get(trade['direction'], trade['direction']).split()[-1]} — "
+            f"{price(trade['entry'], symbol)} ← {price(trade['exit'], symbol)}"
         )
-    return "\n".join(lines)
+        fields.append(
+            f"   {signed_money(trade.get('pnl') or 0.0)} · "
+            f"{code(signed(trade.get('r') or 0.0) + 'R')} · "
+            f"الرصيد {money(trade.get('balance_after') or 0.0)}"
+        )
+    return block("📜 <b>آخر الصفقات الورقية</b>", fields, "<i>الأحدث أولاً</i>")
 
 
 def details_message(sig: dict, trade: dict | None) -> str:
     symbol = sig["symbol"]
-    lines = [
-        f"✅ <b>تفاصيل الإشارة — {name(symbol)}</b>",
-        "━━━━━━━━━━━━",
-        f"➡️ الاتجاه: {SIDE.get(sig['direction'], sig['direction'])}",
-        f"💵 الدخول: {price(sig['entry'], symbol)}",
-        f"🛑 الوقف: {price(sig['stop'], symbol)}",
-        f"🎯 الهدف: {price(sig['target'], symbol)}",
-        f"📏 المخاطرة: {price(sig.get('risk') or (sig['entry'] - sig['stop']), symbol)}",
-        f"📐 الفجوة: {price(sig['gap_low'], symbol)} – {price(sig['gap_high'], symbol)}",
-        f"📊 ATR: {price(sig.get('atr') or 0.0, symbol)}",
-        f"🕒 الفجوة: {when(sig.get('gap_time'))} · التعبئة: {when(sig.get('fill_time'))}",
+    gap = code(
+        f"{price_text(sig['gap_low'], symbol)} – {price_text(sig['gap_high'], symbol)}"
+    )
+    fields = [
+        f"الاتجاه: {SIDE.get(sig['direction'], sig['direction'])}",
+        f"الدخول: {price(sig['entry'], symbol)}",
+        f"الوقف: {price(sig['stop'], symbol)}",
+        f"الهدف: {price(sig['target'], symbol)}",
+        f"المخاطرة: {price(sig.get('risk') or (sig['entry'] - sig['stop']), symbol)}",
+        f"الفجوة: {gap}",
+        f"{code('ATR')}: {price(sig.get('atr') or 0.0, symbol)}",
+        f"الفجوة/التعبئة: {code(when(sig.get('gap_time')))} ← {code(when(sig.get('fill_time')))}",
     ]
     if trade:
-        lines.append(
-            f"💼 الصفقة #{trade['id']}: {trade['gold_lot']:.3f} لوت · "
-            f"مخاطرة {usd(trade['risk_usd'])} $ · "
-            f"{'مفتوحة' if trade['status'] == 'open' else 'مغلقة'}"
+        lot = format(float(trade["gold_lot"]), ".3f")
+        status = "مفتوحة" if trade["status"] == "open" else "مغلقة"
+        fields.append(
+            f"الصفقة: {code('#' + str(trade['id']))} · {code(lot)} لوت · "
+            f"مخاطرة {money(trade['risk_usd'])} · {status}"
         )
-    return "\n".join(lines)
+    return block(
+        f"✅ <b>تفاصيل الإشارة — {name(symbol)}</b>",
+        fields,
+        f"<i>{code('H1 FVG')} · ورقي فقط</i>",
+    )
 
 
 def ignored_message(sig: dict) -> str:
-    return (
-        f"📉 <b>تم تجاهل الإشارة — {name(sig['symbol'])}</b>\n"
-        "━━━━━━━━━━━━\n"
-        f"➡️ {SIDE.get(sig['direction'], sig['direction'])} · دخول {price(sig['entry'], sig['symbol'])}"
+    symbol = sig["symbol"]
+    return block(
+        f"📉 <b>تم تجاهل الإشارة — {name(symbol)}</b>",
+        [
+            f"الاتجاه: {SIDE.get(sig['direction'], sig['direction'])}",
+            f"الدخول: {price(sig['entry'], symbol)}",
+        ],
+        "<i>لن تُفتح صفقة ورقية لهذه الإشارة</i>",
+    )
+
+
+def dismissed_note(outcome: str, symbol: str, direction: str, entry: float) -> str:
+    """The one-line edit that marks an alert as handled."""
+    head = "تم إغلاق الصفقة" if outcome == "closed" else "تم تجاهل الإشارة"
+    return block(
+        f"📉 <b>{head} — {name(symbol)}</b>",
+        [
+            f"الاتجاه: {SIDE.get(direction, direction)}",
+            f"الدخول: {price(entry, symbol)}",
+        ],
+        f"<i>{'أُغلقت بسعر السوق' if outcome == 'closed' else 'بلا صفقة'}</i>",
     )
 
 
 def scan_message(result: dict) -> str:
-    new = result.get("new_signals") or len(result.get("signals") or [])
+    new = result.get("new_signals")
+    if new is None:
+        new = len(result.get("signals") or [])
     closed = len(result.get("closed") or [])
     errors = result.get("errors") or []
-    lines = [
-        "📊 <b>نتيجة الفحص</b>",
-        "━━━━━━━━━━━━",
-        f"🕒 {result.get('scan_at', '-')}",
-        f"🔌 المزوّد: {escape(result.get('provider', '-'))}",
-        f"🆕 إشارات جديدة: {new}",
-        f"🔔 صفقات مغلقة: {closed}",
+    fields = [
+        f"الوقت: {code(stamp(result.get('scan_at')))} برلين",
+        f"المزوّد: {code(result.get('provider') or '—')}",
+        f"إشارات جديدة: {code(new)}",
+        f"صفقات مغلقة: {code(closed)}",
     ]
     for sig in result.get("signals") or []:
-        lines.append(
-            f"• {name(sig['symbol'])} {SIDE.get(sig['direction'], sig['direction']).split()[0]} "
-            f"{price(sig['entry'], sig['symbol'])}"
+        symbol = sig["symbol"]
+        fields.append(
+            f"• {name(symbol)} — {SIDE.get(sig['direction'], sig['direction'])} — "
+            f"{price(sig['entry'], symbol)}"
         )
     if errors:
-        lines.append("⚠️ أخطاء: " + escape("; ".join(errors)[:300]))
-    return "\n".join(lines)
+        fields.append(f"الأخطاء: {code('; '.join(errors)[:180])}")
+    return block(
+        "📊 <b>نتيجة الفحص</b>",
+        fields,
+        f"<i>{code('H1 FVG')} · {code('2R')} · ورقي فقط</i>",
+    )
 
 
 def status_message(snapshot: dict) -> str:
     loop = snapshot.get("loop") or {}
     age = snapshot.get("newest_bar_age_seconds")
-    lines = [
-        "⚙️ <b>الحالة</b>",
-        "━━━━━━━━━━━━",
-        f"🔌 المزوّد: {escape(str(snapshot.get('provider', '-')))}",
-        f"🤖 تلغرام: {'متصل ✅' if snapshot.get('telegram_configured') else 'غير مربوط ❌'}",
-        f"🕒 آخر فحص: {escape(str(snapshot.get('last_scan') or '-'))}",
-        f"🔁 دورات الفحص: {loop.get('scans', 0)}",
-        f"📊 آخر شمعة: {'قبل ' + str(int(age) // 60) + ' دقيقة' if age else '-'}",
-        f"💼 صفقات ورقية مفتوحة: {snapshot.get('paper_open', 0)}",
-        f"🏦 الرصيد الورقي: {usd(snapshot.get('paper_balance') or 0.0)} $",
-        f"📈 آخر تحليل سوق: {escape(str(snapshot.get('last_analysis') or '-'))}",
+    age_text = f"{code(int(age) // 60)} دقيقة" if age else "—"
+    fields = [
+        f"المزوّد: {code(snapshot.get('provider') or '—')}",
+        f"تلغرام: {'متصل ✅' if snapshot.get('telegram_configured') else 'غير مربوط ❌'}",
+        f"آخر فحص: {code(stamp(snapshot.get('last_scan')))} برلين",
+        f"دورات الفحص: {code(loop.get('scans', 0))}",
+        f"عمر آخر شمعة: {age_text}",
+        f"صفقات مفتوحة: {code(snapshot.get('paper_open', 0))}",
+        f"الرصيد الورقي: {money(snapshot.get('paper_balance') or 0.0)}",
+        f"آخر تحليل سوق: {code(stamp(snapshot.get('last_analysis')))} برلين",
     ]
     error = snapshot.get("last_error")
-    if error:
-        lines.append("⚠️ آخر خطأ: " + escape(str(error)[:250]))
-    return "\n".join(lines)
+    note = f"<i>آخر خطأ: {code(str(error)[:180])}</i>" if error else "<i>لا أخطاء مسجلة</i>"
+    return block("⚙️ <b>الحالة</b>", fields, note)
