@@ -188,26 +188,261 @@ check("resistance above price", up["resistance"] > up["price"], f"{up['resistanc
 check("EMA sits between the levels", up["support"] <= up["ema"] <= up["resistance"])
 
 # --------------------------------------------------------------------------- messages
+#
+# The owner's message rules, checked on every rendered template:
+#   HTML only, no Markdown; a bold title, a blank line, one field per line, a
+#   blank line, one italic closing line; Latin digits with a comma for
+#   thousands; every number or Latin token inside a left-to-right isolate (or
+#   <code>, which Telegram renders LTR); buttons of 18 characters at most, in
+#   two rows at most.
+
+import re  # noqa: E402
+
+MAX_LINE = 110
+TAG = re.compile(r"<(/?)([A-Za-z]+)>")
+ALLOWED_TAGS = {"b", "i", "code"}
+ARABIC_DIGITS = re.compile(r"[\u0660-\u0669\u06F0-\u06F9]")
+SPACE_THOUSANDS = re.compile(r"\d \d{3}")
 
 
-signal_text = messages.signal_message(sig, trade)
-check("signal message is HTML", "<b>" in signal_text and "إشارة شراء" in signal_text)
-check("signal message names the pair", "XAUUSD" in signal_text)
-check("signal message has both buttons' data", messages.signal_keyboard(sig.key)[0][0]["callback_data"].startswith("sig:d:"))
+def sig_dict(signal, **extra) -> dict:
+    data = {
+        "symbol": signal.symbol,
+        "direction": signal.direction,
+        "entry": signal.entry,
+        "stop": signal.stop,
+        "target": signal.target,
+        "gap_low": signal.gap_low,
+        "gap_high": signal.gap_high,
+        "risk": signal.risk,
+        "atr": signal.atr,
+        "gap_time": signal.gap_time,
+        "fill_time": signal.fill_time,
+        "key": signal.key,
+    }
+    data.update(extra)
+    return data
+
+
+def audit(text: str) -> list[str]:
+    """Every rule the owner asked for, on one rendered message."""
+    problems: list[str] = []
+    stack: list[str] = []
+    depth = 0
+    pos = 0
+
+    def chunk(body: str, in_code: bool) -> None:
+        nonlocal depth
+        for char in body:
+            if char == messages.FSI:
+                depth += 1
+            elif char == messages.PDI:
+                depth -= 1
+                if depth < 0:
+                    problems.append("PDI without FSI")
+            elif char.isascii() and char.isalnum() and not (in_code or depth > 0):
+                problems.append(f"bare {char!r} outside an isolate")
+
+    for match in TAG.finditer(text):
+        chunk(text[pos : match.start()], "code" in stack)
+        pos = match.end()
+        closing, tag = match.group(1), match.group(2).lower()
+        if tag not in ALLOWED_TAGS:
+            problems.append(f"tag <{tag}>")
+        if closing:
+            if not stack or stack[-1] != tag:
+                problems.append(f"unbalanced </{tag}>")
+            else:
+                stack.pop()
+        else:
+            stack.append(tag)
+    chunk(text[pos:], "code" in stack)
+
+    if stack:
+        problems.append(f"unclosed {stack}")
+    if depth != 0:
+        problems.append(f"isolate depth {depth}")
+    if ARABIC_DIGITS.search(text):
+        problems.append("Arabic-Indic digit")
+    if "**" in text or "__" in text or "`" in text:
+        problems.append("Markdown")
+    if SPACE_THOUSANDS.search(text.replace("<code>", "").replace("</code>", "")):
+        problems.append("space thousands separator")
+
+    lines = text.split("\n")
+    if "<b>" not in lines[0]:
+        problems.append("no bold title")
+    if len(lines) < 4 or lines[1] != "":
+        problems.append("no blank line after the title")
+    if not lines[-1].startswith("<i>") or not lines[-1].endswith("</i>"):
+        problems.append("last line is not the italic note")
+    if "\n\n\n" in text:
+        problems.append("double blank line")
+    if any(len(line) > MAX_LINE for line in lines):
+        problems.append(f"line over {MAX_LINE} chars")
+    if any("━━" in line for line in lines):
+        problems.append("box-drawing separator")
+    return problems
+
+
+digest_rows = [
+    dict(up, symbol="XAUUSD"),
+    dict(down, symbol="BTCUSD"),
+    dict(flat, symbol="USDJPY"),
+]
+
+sample = {
+    "welcome": messages.welcome(),
+    "signal": messages.signal_message(sig, trade),
+    "signal_repeat": messages.signal_message(sig),
+    "close_win": messages.close_message(result, stats),
+    "close_loss": messages.close_message(closed_sell[0], paper.stats(book_sell)),
+    "market": messages.market_digest(digest_rows),
+    "market_one": messages.market_message(up),
+    "balance": messages.balance_message(stats),
+    "trades": messages.trades_message(paper.last_trades(book, 10)),
+    "trades_empty": messages.trades_message([]),
+    "details": messages.details_message(sig_dict(sig), trade),
+    "ignored": messages.ignored_message(sig_dict(sig)),
+    "dismissed": messages.dismissed_note("closed", sig.symbol, sig.direction, sig.entry),
+    "scan": messages.scan_message(
+        {
+            "scan_at": "2026-12-15T05:27:15+00:00",
+            "provider": "oanda",
+            "signals": [sig_dict(sig)],
+            "closed": [result],
+            "errors": [],
+        }
+    ),
+    "status": messages.status_message(
+        {
+            "provider": "oanda",
+            "telegram_configured": True,
+            "last_scan": "2026-12-15T05:27:15+00:00",
+            "loop": {"scans": 7},
+            "newest_bar_age_seconds": 1786,
+            "paper_open": 1,
+            "paper_balance": stats["balance"],
+            "last_analysis": "2026-12-15T05:27:24+00:00",
+            "last_error": None,
+        }
+    ),
+}
+
+for label, text in sample.items():
+    problems = audit(text)
+    check(f"template {label}: every rule holds", not problems, str(problems[:4]))
+
 check(
-    "callback data fits Telegram's 64 bytes",
-    all(len(b["callback_data"].encode()) <= 64 for row in messages.signal_keyboard(sig.key) for b in row),
+    "no Arabic-Indic digits anywhere",
+    not any(ARABIC_DIGITS.search(text) for text in sample.values()),
 )
-close_text = messages.close_message(result, stats)
-check("close message carries entry, exit, $ and R", all(
-    token in close_text for token in ("الدخول", "الخروج", "+19.90 $", "+1.99R", "1 019.90")
-), close_text)
-balance_text = messages.balance_message(stats)
-check("balance message carries the book", "المحفظة الورقية" in balance_text and "1 019.90" in balance_text, balance_text)
-digest = messages.market_digest([up, down, flat])
-check("digest carries all three reads", digest.count("دعم") == 3 and "عرضي" in digest)
-check("market message renders", "وضع السوق" in messages.market_message(up) and "H1" in messages.market_message(up))
-check("balance message escapes nothing broken", "<b>" in balance_text and "&" not in balance_text)
+check(
+    "every number and Latin token is isolated",
+    not any("bare " in problem for text in sample.values() for problem in audit(text)),
+)
+check(
+    "isolates are balanced in every template",
+    all(text.count(messages.FSI) == text.count(messages.PDI) for text in sample.values()),
+)
+check(
+    "every template is one block: title, gap, fields, gap, note",
+    all(text.split("\n")[1] == "" and text.split("\n")[-1].startswith("<i>")
+        for text in sample.values()),
+)
+
+signal_text = sample["signal"]
+check(
+    "signal title reads إشارة جديدة with the pair",
+    "إشارة جديدة" in signal_text.split("\n")[0] and "XAU/USD" in signal_text.split("\n")[0],
+    signal_text.split("\n")[0],
+)
+check(
+    "signal carries the six fields",
+    all(
+        label in signal_text
+        for label in ("الاتجاه:", "الدخول:", "الوقف:", "الهدف:", "المخاطرة:", "الجلسة/الوقت:")
+    ),
+    signal_text,
+)
+check(
+    "signal direction is an arrow",
+    "⬆️ شراء" in signal_text and "⬇️ بيع" in messages.signal_message(sig_sell),
+)
+check("signal price keeps two decimals", "101.30" in signal_text, signal_text)
+
+close_text = sample["close_win"]
+check("close message says ربح", "ربح" in close_text, close_text)
+check("close message says خسارة when it loses", "خسارة" in sample["close_loss"])
+check(
+    "close message carries entry, exit, $, R, balance and win rate",
+    all(
+        token in close_text
+        for token in ("الدخول:", "الخروج:", "+19.90 $", "+1.99R", "1,019.90 $", "نسبة النجاح:")
+    ),
+    close_text,
+)
+check("money uses a comma and two decimals", "1,019.90" in close_text and "1 019" not in close_text)
+
+balance_text = sample["balance"]
+check(
+    "balance carries balance, net, trades, win/loss, rate, best, worst",
+    all(
+        token in balance_text
+        for token in (
+            "الرصيد:",
+            "الصافي:",
+            "الصفقات:",
+            "الفوز/الخسارة:",
+            "نسبة النجاح:",
+            "أفضل صفقة:",
+            "أسوأ صفقة:",
+        )
+    ),
+    balance_text,
+)
+check("balance draws the ▁▂▃▅▇ curve", any(char in balance_text for char in messages.SPARK))
+check("balance message has no raw ampersand", "&" not in balance_text)
+
+digest = sample["market"]
+digest_lines = digest.split("\n")
+for row in digest_rows:
+    pair = messages.CODES[row["symbol"]]
+    check(
+        f"digest keeps {row['symbol']} on one line",
+        sum(1 for line in digest_lines if pair in line) == 1,
+        digest,
+    )
+check("digest shows all three trend words", all(word in digest for word in ("صاعد", "هابط", "عرضي")))
+check(
+    "digest shows price, support and resistance per line",
+    digest_lines[2].count("دعم") == 1 and digest_lines[2].count("مقاومة") == 1,
+    digest_lines[2],
+)
+check("market message renders", "وضع السوق" in sample["market_one"] and "H1" in sample["market_one"])
+check("scan message renders", "نتيجة الفحص" in sample["scan"] and "إشارات جديدة:" in sample["scan"])
+check("status message renders", "الحالة" in sample["status"] and "تلغرام:" in sample["status"])
+
+for name, keyboard in (
+    ("menu", messages.menu_keyboard()),
+    ("signal", messages.signal_keyboard(sig.key)),
+):
+    check(f"{name} buttons: two rows at most", len(keyboard) <= 2, str(len(keyboard)))
+    check(
+        f"{name} buttons: labels 18 characters at most",
+        all(len(button["text"]) <= 18 for row in keyboard for button in row),
+        str([button["text"] for row in keyboard for button in row]),
+    )
+    check(
+        f"{name} buttons: callback data fits 64 bytes",
+        all(len(button["callback_data"].encode()) <= 64 for row in keyboard for button in row),
+    )
+check(
+    "the buttons carry the signal key",
+    messages.signal_keyboard(sig.key)[0][0]["callback_data"].startswith("sig:d:")
+    and messages.signal_keyboard(sig.key)[0][1]["callback_data"].startswith("sig:x:"),
+)
+
 
 # --------------------------------------------------------------------------- bot
 
@@ -236,11 +471,7 @@ import bot  # noqa: E402  (patched telegram is what it uses)
 
 
 def log_entry(signal) -> dict:
-    return {"key": signal.key, "symbol": signal.symbol, "direction": signal.direction,
-            "entry": signal.entry, "stop": signal.stop, "target": signal.target,
-            "gap_low": signal.gap_low, "gap_high": signal.gap_high,
-            "risk": signal.risk, "atr": signal.atr,
-            "gap_time": signal.gap_time, "fill_time": signal.fill_time}
+    return sig_dict(signal)
 
 
 import dataclasses
@@ -330,6 +561,8 @@ check("/scan route", "/scan" in routes)
 check("/signals route", "/signals" in routes)
 check("/paper route", "/paper" in routes)
 check("/market route", "/market" in routes)
+check("/preview route", "/preview" in routes)
+check("/selftest route", "/selftest" in routes)
 health = service.health()
 health_body = json.loads(health.body)
 check("health is ok", health_body["status"] == "ok")
@@ -346,6 +579,6 @@ check("bot state carries no chat id", "909090" not in json.dumps(bot_payload)
       and "123456" not in json.dumps(bot_payload))
 paper_payload = service.paper_state()
 check("paper payload has the balance", paper_payload["balance"] > 0 and "open_trades" in paper_payload)
-check("version is set", service.VERSION == "2.1")
+check("version is set", service.VERSION == "2.2")
 
 print(f"\n{PASSED} checks passed")
