@@ -516,9 +516,12 @@ store._write_json(store._kv_file(), {})
 check("no chat id: not configured yet", telegram.configured() is False)
 check("no chat id: the token alone still polls", telegram.token_present() is True)
 check("no chat id: no owner source", telegram.owner_source() is None)
+check("no chat id: no bound-since stamp", telegram.owner_since() is None)
 check("the first private /start binds the owner", bot.handle_update(
     {"message": {"chat": {"id": 909090, "type": "private"}, "text": "/start"}}) == "bound_owner+menu")
 check("the owner chat is saved", str(store.kv_get("owner_chat_id")) == "909090")
+check("the bind time is stamped", str(store.kv_get("owner_chat_bound_since") or "").endswith("+00:00"),
+      str(store.kv_get("owner_chat_bound_since")))
 check("configured once bound", telegram.configured() is True)
 check("a second chat is ignored after binding", bot.handle_update(
     {"message": {"chat": {"id": 123456, "type": "private"}, "text": "/balance"}}) == "ignored_foreign_chat")
@@ -572,6 +575,17 @@ check(
      "owner_chat_source"} <= set(health_body),
     str(sorted(health_body)),
 )
+check(
+    "health shows the owner chat id as it is",
+    health_body["owner_chat_id"] == "123456",
+    str(health_body.get("owner_chat_id")),
+)
+check(
+    "health shows when that chat was bound",
+    isinstance(health_body["owner_chat_bound_since"], str)
+    and health_body["owner_chat_bound_since"].endswith("+00:00"),
+    str(health_body.get("owner_chat_bound_since")),
+)
 check("health carries no token", "test-token-not-a-real-one" not in health.body.decode())
 bot_payload = service.bot_state()
 check("bot state reports the binding", bot_payload["owner_chat_id_bound"] is True)
@@ -579,6 +593,6 @@ check("bot state carries no chat id", "909090" not in json.dumps(bot_payload)
       and "123456" not in json.dumps(bot_payload))
 paper_payload = service.paper_state()
 check("paper payload has the balance", paper_payload["balance"] > 0 and "open_trades" in paper_payload)
-check("version is set", service.VERSION == "2.2")
+check("version is set", service.VERSION == "2.3")
 
 print(f"\n{PASSED} checks passed")
