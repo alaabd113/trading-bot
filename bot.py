@@ -1,13 +1,13 @@
 """Telegram commands and inline buttons.
 
-Only the owner's chat is served: a message from any other chat is ignored
-without a reply. Every handler answers with a message, and every button press
-is acknowledged with answerCallbackQuery so the client's spinner clears.
+Only the owner's chat is served: before anything is bound, the first private
+chat that writes is saved as the owner (so /start alone finishes the setup);
+after that a message from any other chat is ignored without a reply. Every
+handler answers with a message, and every button press is acknowledged with
+answerCallbackQuery so the client's spinner clears.
 """
 
 from __future__ import annotations
-
-import os
 
 import messages
 import paper
@@ -28,9 +28,14 @@ COMMANDS = {
 }
 
 
-def _own_chat(chat_id) -> bool:
-    expected = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    return not expected or str(chat_id) == str(expected)
+def _private(chat: dict) -> bool:
+    """A private chat; a missing type counts as private (tests, odd clients)."""
+    return str(chat.get("type") or "private") == "private"
+
+
+def _own_chat(chat: dict | None) -> bool:
+    chat = chat or {}
+    return telegram.claim_chat(chat.get("id"), _private(chat))
 
 
 def _log_entry(key: str) -> dict | None:
@@ -131,25 +136,27 @@ def signal_dismiss(key: str, message_id: int | None = None) -> str:
 
 
 def handle_message(message: dict) -> str:
-    chat_id = (message.get("chat") or {}).get("id")
-    if not _own_chat(chat_id):
+    chat = message.get("chat") or {}
+    was_bound = telegram.owner_bound()
+    if not _own_chat(chat):
         return "ignored_foreign_chat"
+    bound_now = not was_bound and telegram.owner_bound()
     text = (message.get("text") or "").strip()
     if not text:
-        return "ignored_no_text"
+        return "bound_owner" if bound_now else "ignored_no_text"
     word = text.split()[0].split("@")[0].lower()
     action = COMMANDS.get(word)
     if not action:
         telegram.send(
             "🤖 اختر من الأزرار 👇", keyboard=messages.menu_keyboard()
         )
-        return "unknown"
-    return ACTIONS[action]()
+        return "bound_owner" if bound_now else "unknown"
+    return ("bound_owner+" if bound_now else "") + ACTIONS[action]()
 
 
 def handle_callback(callback: dict) -> str:
-    chat_id = ((callback.get("message") or {}).get("chat") or {}).get("id")
-    if not _own_chat(chat_id):
+    chat = (callback.get("message") or {}).get("chat") or {}
+    if not _own_chat(chat):
         return "ignored_foreign_chat"
     data = (callback.get("data") or "").strip()
     callback_id = callback.get("id") or ""
