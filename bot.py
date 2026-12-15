@@ -117,18 +117,19 @@ def signal_dismiss(key: str, message_id: int | None = None) -> str:
         ignored.add(key)
         state["ignored"] = sorted(ignored)[-500:]
         store.save(state)
-        telegram.send(messages.ignored_message(entry) if entry else "📉 تم التجاهل")
+        blank = {"symbol": "-", "direction": "-", "entry": 0.0}
+        telegram.send(messages.ignored_message(entry or blank))
         outcome = "ignored"
 
     if message_id:
-        side = "شراء" if entry.get("direction") == "buy" else "بيع"
         symbol = entry.get("symbol") or (trade or {}).get("symbol") or "-"
-        text = (
-            f"📉 <b>تم {'إغلاق الصفقة' if outcome == 'closed' else 'تجاهل الإشارة'} — "
-            f"{messages.name(symbol)}</b>\n"
-            f"➡️ {side} · دخول {messages.price(float(entry.get('entry') or 0), symbol)}"
+        direction = entry.get("direction") or (trade or {}).get("direction") or "-"
+        entry_price = float(entry.get("entry") or (trade or {}).get("entry") or 0.0)
+        telegram.edit(
+            message_id,
+            messages.dismissed_note(outcome, symbol, direction, entry_price),
+            [],
         )
-        telegram.edit(message_id, text, [])
     return outcome
 
 
