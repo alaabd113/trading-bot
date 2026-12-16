@@ -316,18 +316,35 @@ def market_message(row: dict) -> str:
 
 
 def market_digest(rows: list[dict]) -> str:
-    """One line per symbol: code — trend — price — support/resistance."""
+    """Each symbol its own block: the pair, then one labelled fact per line."""
     fields: list[str] = []
+    counts = {"down": 0, "up": 0, "range": 0}
     for row in rows:
         symbol = row["symbol"]
-        fields.append(
-            f"{iso(CODES.get(symbol, symbol))} — {TREND.get(row['trend'], row['trend'])} — "
-            f"{iso(price_text(row['price'], symbol))} — "
-            f"دعم {iso(price_text(row['support'], symbol))} / "
-            f"مقاومة {iso(price_text(row['resistance'], symbol))}"
+        trend = row["trend"]
+        if trend in counts:
+            counts[trend] += 1
+        if fields:
+            fields.append("")
+        fields.extend(
+            [
+                f"<b>{name(symbol)}</b>",
+                f"الاتجاه: {TREND.get(trend, trend)}",
+                f"السعر: {price(row['price'], symbol)}",
+                f"الدعم: {price(row['support'], symbol)}",
+                f"المقاومة: {price(row['resistance'], symbol)}",
+            ]
         )
     if not fields:
         fields = ["لا بيانات متاحة الآن"]
+    else:
+        summary = " · ".join(
+            f"{code(counts[key])} {word}"
+            for key, word in (("down", "هابط"), ("up", "صاعد"), ("range", "عرضي"))
+            if counts[key]
+        )
+        if summary:
+            fields.extend(["", f"الخلاصة: {summary}"])
     stamp = hhmm(rows[0]["at"]) if rows else hhmm(None)
     return block(
         f"📊 <b>وضع السوق الآن — {code('H1')}</b>",
