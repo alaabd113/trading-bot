@@ -36,12 +36,21 @@ import paper
 import providers
 import runner
 import store
+import stratbooks
+import strategy_runner
 import telegram
 
-VERSION = "2.3"
+VERSION = "2.4"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
+STRATEGY_INTERVAL_MINUTES = int(os.environ.get("STRATEGY_INTERVAL_MINUTES", "5"))
+FRESH_BOOT_HOLD_SECONDS = int(os.environ.get("FRESH_BOOT_HOLD_SECONDS", "600"))
+STATE_RESTORE = store.restore_from_env()
+# A deploy that comes up with neither a state file nor a snapshot in the
+# environment holds the loops for a few minutes instead of alerting on a fresh
+# 1,000 book; a deploy that restored a snapshot starts at once.
+BOOT_HOLD_SECONDS = FRESH_BOOT_HOLD_SECONDS if STATE_RESTORE == "empty" else 0
 
 _loop_state: dict = {
     "scan_running": False,
@@ -56,11 +65,14 @@ _loop_state: dict = {
     "last_poll": None,
     "poll_error": None,
     "last_command": None,
+    "strategy_runs": 0,
+    "last_strategy": None,
+    "last_strategy_error": None,
 }
 
 
 async def _scan_loop() -> None:
-    await asyncio.sleep(STARTUP_DELAY_SECONDS)
+    await asyncio.sleep(STARTUP_DELAY_SECONDS + BOOT_HOLD_SECONDS)
     while True:
         _loop_state["scan_running"] = True
         try:
@@ -84,7 +96,7 @@ def _seconds_to_next_slot(interval_minutes: int) -> float:
 
 
 async def _market_loop() -> None:
-    await asyncio.sleep(STARTUP_DELAY_SECONDS)
+    await asyncio.sleep(STARTUP_DELAY_SECONDS + BOOT_HOLD_SECONDS)
     while True:
         await asyncio.sleep(_seconds_to_next_slot(MARKET_INTERVAL_MINUTES))
         try:
@@ -98,6 +110,21 @@ async def _market_loop() -> None:
                 )
         except Exception as exc:  # noqa: BLE001
             _loop_state["last_market_error"] = f"{type(exc).__name__}: {exc}"
+
+
+async def _strategy_loop() -> None:
+    """Every STRATEGY_INTERVAL_MINUTES: close/open the strategy books on new bars."""
+    await asyncio.sleep(STARTUP_DELAY_SECONDS + BOOT_HOLD_SECONDS)
+    while True:
+        try:
+            result = await asyncio.to_thread(strategy_runner.run_once, True)
+            _loop_state["last_strategy"] = result["scan_at"]
+            _loop_state["last_strategy_error"] = "; ".join(result["errors"]) or None
+        except Exception as exc:  # noqa: BLE001
+            _loop_state["last_strategy"] = store.now_iso()
+            _loop_state["last_strategy_error"] = f"{type(exc).__name__}: {exc}"
+        _loop_state["strategy_runs"] += 1
+        await asyncio.sleep(max(1, STRATEGY_INTERVAL_MINUTES) * 60)
 
 
 async def _poll_loop() -> None:
@@ -134,6 +161,7 @@ async def _poll_loop() -> None:
 async def lifespan(app: FastAPI):
     tasks = [
         asyncio.create_task(_scan_loop()),
+        asyncio.create_task(_strategy_loop()),
         asyncio.create_task(_market_loop()),
         asyncio.create_task(_poll_loop()),
     ]
@@ -174,11 +202,26 @@ def root() -> dict:
             "/scan",
             "/signals",
             "/paper",
+            "/strategies",
+            "/state",
             "/market",
             "/preview",
             "/selftest",
         ],
     }
+
+
+def _strategy_overview() -> dict:
+    out: dict = {}
+    for bid in stratbooks.BOOK_IDS:
+        st = stratbooks.stats(stratbooks.load(bid))
+        out[bid] = {
+            "balance": st["balance"],
+            "closed": st["closed"],
+            "open": st["open"],
+            "pending": st["pending"],
+        }
+    return out
 
 
 @app.get("/health")
@@ -208,6 +251,16 @@ def health() -> JSONResponse:
             "market_key_present": bool(os.environ.get("TWELVEDATA_API_KEY", "").strip()),
             "last_bars": {s: _iso(t) for s, t in bars.items()},
             "newest_bar_utc": _iso(max(bars.values())) if bars else None,
+            "strategy_interval_minutes": STRATEGY_INTERVAL_MINUTES,
+            "strategy_runs": _loop_state.get("strategy_runs"),
+            "last_strategy": _loop_state.get("last_strategy"),
+            "last_strategy_error": _loop_state.get("last_strategy_error"),
+            "state_restore": STATE_RESTORE,
+            "startup_hold_seconds": BOOT_HOLD_SECONDS,
+            "state_seed_present": bool(
+                (os.environ.get("PAPER_STATE_GZ") or os.environ.get("PAPER_STATE_JSON") or "").strip()
+            ),
+            "strategies": _strategy_overview(),
         }
     )
     return JSONResponse(body)
@@ -251,6 +304,24 @@ def paper_state(limit: int = 10) -> dict:
         "last_trades": paper.last_trades(book, max(1, min(limit, 50))),
         "reset_on_redeploy": os.environ.get("DATA_DIR", "data") == "data",
     }
+
+
+@app.get("/strategies")
+def strategies_state(limit: int = 5) -> dict:
+    """Every strategy book: balance, stats, open/pending trades, last trades."""
+    lim = max(1, min(limit, 50))
+    books = [stratbooks.summary(bid, lim) for bid in stratbooks.BOOK_IDS]
+    return {
+        "count": len(books),
+        "books": books,
+        "paper_balance": paper.stats(paper.load())["balance"],
+    }
+
+
+@app.get("/state")
+def state_snapshot() -> dict:
+    """The full runtime state (paper book, alert state, kv, strategy books)."""
+    return store.snapshot()
 
 
 @app.get("/market")

@@ -13,6 +13,7 @@ import messages
 import paper
 import runner
 import store
+import stratbooks
 import telegram
 
 COMMANDS = {
@@ -24,6 +25,7 @@ COMMANDS = {
     "/balance": "balance",
     "/paper": "balance",
     "/trades": "trades",
+    "/strategies": "strategies",
     "/status": "status",
 }
 
@@ -75,6 +77,12 @@ def action_trades() -> str:
     return "trades"
 
 
+def action_strategies() -> str:
+    books = [stratbooks.summary(bid, 5) for bid in stratbooks.BOOK_IDS]
+    telegram.send(messages.strategies_message(books))
+    return "strategies"
+
+
 def action_status() -> str:
     telegram.send(messages.status_message(runner.status_snapshot()))
     return "status"
@@ -86,6 +94,7 @@ ACTIONS = {
     "market": action_market,
     "balance": action_balance,
     "trades": action_trades,
+    "strategies": action_strategies,
     "status": action_status,
 }
 
