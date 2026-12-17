@@ -33,7 +33,15 @@ INSTRUMENTS: dict[str, tuple[str, ...]] = {
     "US100": ("NAS100_USD", "US100_USD", "NAS100_USD"),
 }
 
-GRANULARITY = {"1h": "H1", "5m": "M5"}
+GRANULARITY = {
+    "1m": "M1",
+    "5m": "M5",
+    "15m": "M15",
+    "1h": "H1",
+    "4h": "H4",
+    "1d": "D",
+    "1day": "D",
+}
 
 BARS = int(os.environ.get("OANDA_CANDLE_COUNT", "400"))
 TIMEOUT = float(os.environ.get("MARKET_HTTP_TIMEOUT", "20"))
@@ -109,7 +117,7 @@ def parse_payload(payload: dict) -> list[dict]:
     return _clean(rows)
 
 
-def fetch(symbol: str, interval: str) -> list[dict]:
+def fetch(symbol: str, interval: str, count: int | None = None) -> list[dict]:
     symbol = symbol.upper()
     gran = GRANULARITY.get(interval)
     if not gran:
@@ -122,7 +130,7 @@ def fetch(symbol: str, interval: str) -> list[dict]:
         "Accept": "application/json",
         "User-Agent": "msnr-fvg-bot/1.0",
     }
-    params = {"granularity": gran, "count": str(BARS), "price": "M"}
+    params = {"granularity": gran, "count": str(int(count) if count else BARS), "price": "M"}
 
     candidates = list(INSTRUMENTS[symbol])
     known = _resolved.get(symbol)

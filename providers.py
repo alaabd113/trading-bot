@@ -124,6 +124,8 @@ def _clean(rows: Iterable[dict]) -> list[dict]:
 
 
 def _yahoo(symbol: str, interval: str) -> list[dict]:
+    if interval not in YAHOO_INTERVAL:
+        raise ProviderError(f"yahoo: interval {interval} is not supported here")
     ticker = YAHOO_SYMBOL[symbol]
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
     params = {
@@ -159,6 +161,8 @@ def _twelvedata(symbol: str, interval: str) -> list[dict]:
     key = os.environ.get("TWELVEDATA_API_KEY", "").strip()
     if not key:
         raise ProviderError("TWELVEDATA_API_KEY is not set")
+    if interval not in ("1h", "5m"):
+        raise ProviderError(f"twelvedata: interval {interval} is not supported here")
     params = {
         "symbol": TWELVEDATA_SYMBOL[symbol],
         "interval": interval,
@@ -193,7 +197,7 @@ def _twelvedata(symbol: str, interval: str) -> list[dict]:
     return _clean(rows)
 
 
-def fetch_candles(symbol: str, interval: str) -> list[dict]:
+def fetch_candles(symbol: str, interval: str, count: int | None = None) -> list[dict]:
     """Fetch one symbol's candles from the configured provider (with fallback)."""
     global _LAST_OK
     symbol = symbol.upper()
@@ -204,7 +208,7 @@ def fetch_candles(symbol: str, interval: str) -> list[dict]:
     for name in provider_chain():
         try:
             if name == "oanda":
-                rows = providers_oanda.fetch(symbol, interval)
+                rows = providers_oanda.fetch(symbol, interval, count)
             elif name == "twelvedata":
                 rows = _twelvedata(symbol, interval)
             elif name == "yahoo":

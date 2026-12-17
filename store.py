@@ -7,6 +7,8 @@ Attach a paid disk and point DATA_DIR at it if that matters.
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import os
 import tempfile
@@ -92,3 +94,66 @@ def kv_set(key: str, value) -> None:
     data[key] = value
     data = dict(sorted(data.items()))
     _write_json(_kv_file(), data)
+
+
+# --------------------------------------------------------------------------- snapshot / restore
+
+
+def snapshot() -> dict:
+    """The whole runtime state as one JSON-able dict (/state, backups)."""
+    import paper  # local import: paper imports store
+    import stratbooks
+
+    return {
+        "version": 1,
+        "at": now_iso(),
+        "paper": paper.load(),
+        "store": load(),
+        "kv": kv(),
+        "strategies": {bid: stratbooks.load(bid) for bid in stratbooks.BOOK_IDS},
+    }
+
+
+def restore_from_env() -> str:
+    """Rebuild state on a fresh disk from PAPER_STATE_GZ / PAPER_STATE_JSON.
+
+    Called at startup, before any loop runs. A host without a persistent disk
+    wipes data/ on every deploy; with the snapshot stored in the environment
+    the bot comes back with the same balance, trades and seen signals.
+    """
+    if _file().exists():
+        return "exists"
+    blob = (
+        os.environ.get("PAPER_STATE_GZ")
+        or os.environ.get("PAPER_STATE_JSON")
+        or ""
+    ).strip()
+    if not blob:
+        return "empty"
+    try:
+        if blob.startswith("{"):
+            payload = json.loads(blob)
+        else:
+            payload = json.loads(gzip.decompress(base64.b64decode(blob)).decode("utf-8"))
+    except Exception:  # noqa: BLE001 - a bad value must not stop the service
+        return "invalid"
+    if not isinstance(payload, dict):
+        return "invalid"
+    data_dir()
+    paper_payload = payload.get("paper")
+    if isinstance(paper_payload, dict):
+        _write_json(data_dir() / "paper.json", paper_payload)
+    elif "trades" in payload and "balance" in payload:
+        _write_json(data_dir() / "paper.json", payload)
+    if isinstance(payload.get("store"), dict):
+        _write_json(_file(), payload["store"])
+    if isinstance(payload.get("kv"), dict):
+        _write_json(_kv_file(), payload["kv"])
+    strategies = payload.get("strategies")
+    if isinstance(strategies, dict):
+        sdir = data_dir() / "strategies"
+        sdir.mkdir(parents=True, exist_ok=True)
+        for bid, book in strategies.items():
+            if isinstance(book, dict) and isinstance(bid, str) and "/" not in bid:
+                _write_json(sdir / f"{bid}.json", book)
+    return "restored"
