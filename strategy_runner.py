@@ -167,6 +167,13 @@ def _mark_bar(book: dict, book_id: str, symbol: str, candles: dict) -> None:
 
 def run_once(send: bool = True) -> dict:
     with _RUN_LOCK:
+        if store.kv_get("maintenance"):
+            return {
+                "scan_at": store.now_iso(),
+                "books": {},
+                "errors": [],
+                "skipped": "maintenance",
+            }
         now_ts = int(time.time())
         out: dict = {"scan_at": store.now_iso(), "books": {}, "errors": []}
         candles, errors = fetch_all(now_ts)
@@ -207,13 +214,28 @@ def run_once(send: bool = True) -> dict:
                 trade = ev["trade"]
                 if ev["type"] == "open":
                     opened += 1
+                    rows_now = (
+                        (candles.get(trade["symbol"]) or {}).get(cfg["interval"]) or []
+                    )
+                    now_price = float(rows_now[-1]["close"]) if rows_now else float(trade["entry"])
                     if send:
                         ok, detail = telegram.send_all(
-                            strategy_messages.strategy_open_message(book_id, trade)
+                            strategy_messages.strategy_open_message(
+                                book_id, trade, now_price=now_price
+                            )
                         )
                     else:
                         ok, detail = False, "not_sent_dry_run"
                     trade["alert_open"] = detail
+                elif ev["type"] in ("tp1", "tp2"):
+                    level = 1 if ev["type"] == "tp1" else 2
+                    if send:
+                        ok, detail = telegram.send_all(
+                            strategy_messages.strategy_tp_message(book_id, trade, level)
+                        )
+                    else:
+                        ok, detail = False, "not_sent_dry_run"
+                    trade[f"alert_tp{level}"] = detail
                 elif ev["type"] == "close":
                     closed += 1
                     summary = stratbooks.stats(book)
