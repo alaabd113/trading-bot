@@ -211,6 +211,10 @@ def _new_trade(state: dict, book_id: str, sig: dict, symbol: str, status: str) -
         "reason": None,
         "hit1": False,
         "hit2": False,
+        "hit_tp1": False,
+        "hit_tp2": False,
+        "hit_tp3": False,
+        "max_fav": None,
         "be_armed": False,
         "realized": 0.0,
         "remaining": 1.0,
@@ -323,6 +327,14 @@ def advance(state: dict, book_id: str, candles_by_symbol: dict[str, list[dict]])
             if ts <= int(trade["eval_ts"] or trade["fill_time"]):
                 continue
             hi, lo = float(bar["high"]), float(bar["low"])
+            fav = hi if sign > 0 else lo
+            prev_fav = trade.get("max_fav")
+            if prev_fav is None or (fav > prev_fav if sign > 0 else fav < prev_fav):
+                trade["max_fav"] = round(fav, 4)
+            for key, level in (("hit_tp1", tp1), ("hit_tp2", tp2), ("hit_tp3", tp3)):
+                if not trade.get(key) and level:
+                    if (sign > 0 and hi >= level) or (sign < 0 and lo <= level):
+                        trade[key] = True
             stop = float(trade["stop_now"])
             stop_hit = (lo <= stop) if sign > 0 else (hi >= stop)
             if stop_hit:
@@ -342,6 +354,7 @@ def advance(state: dict, book_id: str, candles_by_symbol: dict[str, list[dict]])
                 trade["hit1"] = True
                 trade["be_armed"] = True
                 trade["stop_now"] = entry
+                events.append({"type": "tp1", "book": book_id, "trade": trade})
             if be_hit and not trade["be_armed"]:
                 trade["be_armed"] = True
                 trade["stop_now"] = entry
@@ -349,6 +362,7 @@ def advance(state: dict, book_id: str, candles_by_symbol: dict[str, list[dict]])
                 trade["realized"] += (1.0 / 3.0) * r2
                 trade["remaining"] -= 1.0 / 3.0
                 trade["hit2"] = True
+                events.append({"type": "tp2", "book": book_id, "trade": trade})
                 if abs(tp3 - tp2) < 1e-9:
                     realized = trade["realized"] + trade["remaining"] * r2
                     trade["remaining"] = 0.0
