@@ -28,23 +28,36 @@ width filter, 2R.
 
 | Path | What it gives |
 | --- | --- |
-| `GET /health` | liveness, the loop's last run, provider, bar ages, paper balance |
+| `GET /health` | liveness, the loop's last run, provider, bar ages, paper balance, user counts |
 | `POST /scan` (also `GET`) | scan now, open paper trades, close the touched ones |
 | `GET /signals` | the last alerts this instance sent |
 | `GET /paper` | the paper book: balance, win rate, total R, open trades, curve |
+| `GET /strategies` | the five strategy books: balance, stats, open/pending trades, last trades |
+| `GET /state` | the whole runtime state (paper, store, kv, users, strategy books) for backups |
 | `GET /market` | trend, nearest support/resistance and last price per symbol |
 | `GET /bot` | what the Telegram poller has seen (no token, no chat id) |
 | `GET /preview` | the three owner screens (menu, market, wallet) rendered from live data, sent nowhere |
 | `GET /selftest` | send menu + market + wallet to the bound owner chat and report each result |
+| `GET /admin?token=…` | لوحة الأدمن: المستخدمون وحالتهم وأزرار تفعيل/إيقاف (POST) محمية بـ `ADMIN_TOKEN`، بدون رمز صحيح ترجع 403 |
 
 ## أوامر البوت / Bot commands
 
 `/start` · `/menu` — قائمة بأزرار في سطرين: 📊 فحص · 📈 السوق · 💰 المحفظة · 📜 الصفقات · ⚙️ الحالة
-`/scan` · `/market` · `/balance` (أو `/paper`) · `/trades` · `/status`
+`/scan` · `/market` · `/balance` (أو `/paper`) · `/trades` · `/strategies` · `/status`
 
 كل تنبيه إشارة يجي معه زرّان: **✅ تفاصيل** و **📉 تجاهل**.
 «تجاهل» يقفل الصفقة الورقية بسعر السوق الحالي إذا كانت مفتوحة، وإذا كانت
 مغلقة يعلّم الإشارة كمتجاهلة. كل ضغطة زر تُجاب بـ `answerCallbackQuery`.
+
+## المستخدمون والأدمن / Multi-user and admin
+
+- كل محادثة خاصة ترسل `/start` تُسجَّل تلقائياً (رقم تلغرام، username، الاسم، أول ظهور) بحالة **pending**، ويوصلها ردّ قصير واحد: «طلبك عند الأدمن».
+- المالك (`TELEGRAM_CHAT_ID`) **admin دائم** ولا يمكن إيقافه.
+- أوامر الأدمن في تلغرام فقط: `/users` (المنتظرون والمعتمدون والموقوفون)، `/approve <id>`، `/block <id>`، `/unblock <id>`.
+- الإشارات وتنبيهات الإغلاق وملخص السوق تُرسل **للمعتمدين فقط** (مع الأدمن). المنتظر لا يستلم تنبيهات، والموقوف لا يستلم شيئاً ولا يُرد عليه.
+- لوحة الويب: `GET /admin?token=<ADMIN_TOKEN>` — جدول عربي بسيط بلا مكتبات خارجية، وأزرار التفعيل/الإيقاف ترسل `POST /admin` بنفس الرمز. بدون `ADMIN_TOKEN` أو برمز خاطئ ترجع 403.
+- `users` تُحفظ في `data/users.json` وهي ضمن `GET /state` و`PAPER_STATE_GZ`، فتبقى بعد أي redeploy.
+- المشغّل يتطلب المتغير `ADMIN_TOKEN` على Render (قيمة عشوائية سرية).
 
 ## قواعد الرسائل / Message rules
 
@@ -74,15 +87,35 @@ HTML فقط (`<b>`, `<i>`, `<code>`) — بلا Markdown، وبلا خطوط ف�
 ## الحلقات / Loops inside the service
 
 - **scan** كل `SCAN_INTERVAL_MINUTES` (5): فحص H1، إشارات جديدة، إقفال الصفقات الملموسة.
+- **strategy** كل `STRATEGY_INTERVAL_MINUTES` (5): خمس استراتيجيات من نظام الذهب، كل واحدة بمحفظة ورقية مستقلة (تبدأ من 1,000 $ ومخاطرة 1%):
+  - `SAC` — QTH_HERMES_SAC (M15، أمر معلّق عند إعادة الاختبار) على XAUUSD وBTCUSD وUS100
+  - `FVG4` — QTH_FVG_FOUR_RULES (M15 مع اتجاه H4، أمر معلّق منتصف الفجوة) على نفس الرموز
+  - `SMC` — QTH_ALAA_SMC_GOLD (M15، دخول عند الإغلاق) على نفس الرموز
+  - `CRT_CLOSE` — CRT+CISD بنسخة الدخول عند إغلاق شمعة الإشارة c3 (M15) على XAUUSD
+  - `ALAA_ADV` — «علاء متطورة» (تصويت 6 فريمات M5 + محفّز M1 + H1 EMA200 + CHOP) على XAUUSD
+  نفس بوابات الباك تست (`v31_gate` + فلتر ADX المعاكس + سقف 0.00375×الدخول)، إدارة الأثلاث TP1/TP2/TP3 مع نقل الوقف للدخول بعد TP1 وتعامل عند +1R، مهلة 672 شمعة، وكلفة 0.0001×الدخول محسومة من R. الحالة في `data/strategies/<id>.json`.
 - **market** كل `MARKET_INTERVAL_MINUTES` (120)، على الساعات الزوجية: رسالة واحدة، سطر لكل رمز.
 - **poll** long-polling لتلغرام: أوامر وأزرار. يتوقف بهدوء إذا لم يكن التوكن مضبوطاً.
+
+## استرجاع الحالة قبل أي deploy (State before a redeploy)
+
+Render المجاني بلا قرص دائم: كل نشر يمسح `data/` (المحفظة الورقية، `kv`، المحافظ الخمس، والمستخدمين). لذلك قبل أي deploy:
+
+1. خذ الحالة الحالية من `GET /state` (JSON).
+2. اضغطها gzip ثم base64 والصقها في متغير البيئة `PAPER_STATE_GZ` على Render.
+3. انشر الكود بعدها فقط — إذا كان `data/state.json` مفقوداً والبوت أقلع و`PAPER_STATE_GZ` مضبوط، يعيد المستخدمين والمحفظة الورقية وحالة التنبيهات و`kv` والمحافظ الخمس من ذلك المتغير قبل بدء الحلقات.
+4. تحقق بعد النشر: `GET /paper` (الرصيد وعدد الصفقات)، `GET /state` (المستخدمون داخل `users`)، و`GET /health` (`state_restore: restored`).
+
+إذا أقلع البوت بحالة فارغة تماماً (بلا ملف ولا snapshot) ينتظر `FRESH_BOOT_HOLD_SECONDS`
+(600 ثانية افتراضياً) قبل أول فحص كي لا يفتح/ينبّه على محفظة جديدة من 1,000.
 
 ## التشغيل / Run
 
 ```bash
 pip install -r requirements.txt
 export TELEGRAM_BOT_TOKEN=...   # never in the repo
-export TELEGRAM_CHAT_ID=...
+export TELEGRAM_CHAT_ID=...     # the admin chat id
+export ADMIN_TOKEN=...          # protects /admin (403 without it)
 export OANDA_API_TOKEN=...      # practice token; without it the scanner falls back
 uvicorn app:app --host 0.0.0.0 --port 8000
 ```
@@ -103,5 +136,5 @@ The service redeploys on every commit to `main`.
 ## الاختبار / Tests
 
 ```bash
-python test_local.py    # 124 checks, synthetic candles, no network
+python test_local.py    # 238 checks, synthetic candles, no network
 ```
