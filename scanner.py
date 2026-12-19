@@ -5,7 +5,8 @@ Rule (identical to the accepted test, H1):
   bearish gap:  low[i-2]  > high[i]       -> gap zone = [high[i], low[i-2]]
   entry:        the midpoint of the gap, filled when price trades back into it
   stop:         the far edge of the gap +/- 0.25 ATR(14) of the filling bar
-  target:       2R from the entry
+  target:       2R from the entry (Tp1, the only target the close logic uses)
+  Tp2/Tp3:      3R and 4R from the same risk distance, optional extras for the alert
   no width filter; the gap dies if price closes past the zone by more than 0.25 ATR,
   or if it is not filled within 120 bars.
 
@@ -38,6 +39,8 @@ class Signal:
     gap_time: int
     fill_time: int
     atr: float
+    tp2: float = 0.0
+    tp3: float = 0.0
     key: str = field(default="")
 
     def as_dict(self) -> dict:
@@ -138,12 +141,16 @@ def detect(
                 if risk <= 0:
                     continue
                 target = entry + target_r * risk
+                tp2 = entry + 3.0 * risk
+                tp3 = entry + 4.0 * risk
             else:
                 stop = zh + STOP_BUFFER_ATR * a[j]
                 risk = stop - entry
                 if risk <= 0:
                     continue
                 target = entry - target_r * risk
+                tp2 = entry - 3.0 * risk
+                tp3 = entry - 4.0 * risk
 
             found.append(
                 Signal(
@@ -159,6 +166,8 @@ def detect(
                     gap_time=int(candles[i]["ts"]),
                     fill_time=int(candles[j]["ts"]),
                     atr=round_price(symbol, a[j]),
+                    tp2=round_price(symbol, tp2),
+                    tp3=round_price(symbol, tp3),
                     key=f"{symbol}|{interval}|{direction}|{int(candles[i]['ts'])}",
                 )
             )

@@ -96,6 +96,12 @@ def open_from_signal(state: dict, sig) -> dict | None:
     if risk_usd <= 0:
         return None
     units = risk_usd / risk_price
+    tp2 = getattr(sig, "tp2", None)
+    tp3 = getattr(sig, "tp3", None)
+    if not tp2 or not tp3:
+        sign = 1.0 if sig.direction == "buy" else -1.0
+        tp2 = tp2 or round(float(sig.entry) + sign * 3.0 * risk_price, 8)
+        tp3 = tp3 or round(float(sig.entry) + sign * 4.0 * risk_price, 8)
     trade = {
         "id": int(state["next_id"]),
         "key": sig.key,
@@ -104,6 +110,13 @@ def open_from_signal(state: dict, sig) -> dict | None:
         "entry": float(sig.entry),
         "stop": float(sig.stop),
         "target": float(sig.target),
+        "tp1": float(sig.target),
+        "tp2": float(tp2),
+        "tp3": float(tp3),
+        "hit_tp1": False,
+        "hit_tp2": False,
+        "hit_tp3": False,
+        "max_fav": None,
         "risk_price": round(risk_price, 8),
         "units": round(units, 6),
         "gold_lot": round(gold_lot(units), 4),
@@ -124,29 +137,41 @@ def open_from_signal(state: dict, sig) -> dict | None:
     return trade
 
 
-def _walk(trade: dict, candles: list[dict]) -> tuple[float, int, str] | None:
-    """First touch of the stop or the target on a closed bar after the fill.
-
-    Stop is checked before target inside the same bar, the same way the
-    backtests counted it: the pessimistic reading, never the flattering one.
-    """
+def _walk(trade: dict, candles: list[dict]):
+    """First stop/target touch on a closed bar, plus target hits from max excursion."""
     stop = trade["stop"]
     target = trade["target"]
     buy = trade["direction"] == "buy"
+    tp_levels = (
+        float(trade.get("tp1") or target),
+        float(trade.get("tp2") or 0.0),
+        float(trade.get("tp3") or 0.0),
+    )
+    hits = [False, False, False]
+    max_fav = None
     for candle in candles:
         ts = int(candle["ts"])
         if ts <= int(trade["fill_time"]):
             continue
+        hi = float(candle["high"])
+        lo = float(candle["low"])
+        fav = hi if buy else lo
+        if max_fav is None or (fav > max_fav if buy else fav < max_fav):
+            max_fav = fav
+        for idx, level in enumerate(tp_levels):
+            if level and not hits[idx]:
+                if (buy and hi >= level) or (not buy and lo <= level):
+                    hits[idx] = True
         if buy:
-            if candle["low"] <= stop:
-                return stop, ts, "stop"
-            if candle["high"] >= target:
-                return target, ts, "target"
+            if lo <= stop:
+                return stop, ts, "stop", hits, max_fav
+            if hi >= target:
+                return target, ts, "target", hits, max_fav
         else:
-            if candle["high"] >= stop:
-                return stop, ts, "stop"
-            if candle["low"] <= target:
-                return target, ts, "target"
+            if hi >= stop:
+                return stop, ts, "stop", hits, max_fav
+            if lo <= target:
+                return target, ts, "target", hits, max_fav
     return None
 
 
@@ -178,7 +203,9 @@ def evaluate(state: dict, candles_by_symbol: dict[str, list[dict]]) -> list[dict
         hit = _walk(trade, candles)
         if not hit:
             continue
-        exit_price, ts, reason = hit
+        exit_price, ts, reason, hits, max_fav = hit
+        trade["hit_tp1"], trade["hit_tp2"], trade["hit_tp3"] = hits
+        trade["max_fav"] = round(max_fav, 8) if max_fav is not None else None
         closed.append(_book(state, trade, exit_price, ts, reason))
     return closed
 
