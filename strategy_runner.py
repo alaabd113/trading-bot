@@ -19,6 +19,7 @@ import os
 import threading
 import time
 
+import portfolio
 import providers
 import strategies
 import store
@@ -140,8 +141,8 @@ def _candidates(book_id: str, candles: dict, now_ts: int, cache: dict | None = N
             sig, _diag = cache["alaa"]
         else:
             sig, _diag = strategies.alaa_advanced_signal(data)
-            if cache is not None:
-                cache["alaa"] = (sig, _diag)
+        if cache is not None:
+            cache["alaa"] = (sig, _diag)
         if sig and _fresh(sig, 60, now_ts) and strategies.risk_cap_ok(sig):
             out.append(("XAUUSD", sig))
     return out
@@ -182,7 +183,7 @@ def run_once(send: bool = True) -> dict:
         for book_id in stratbooks.BOOK_IDS:
             cfg = stratbooks.BOOKS[book_id]
             book = stratbooks.load(book_id)
-            book_errors = []
+            book_errors: list[str] = []
             events: list[dict] = []
 
             by_symbol = {
@@ -218,33 +219,35 @@ def run_once(send: bool = True) -> dict:
                         (candles.get(trade["symbol"]) or {}).get(cfg["interval"]) or []
                     )
                     now_price = float(rows_now[-1]["close"]) if rows_now else float(trade["entry"])
-                    if send:
-                        ok, detail = telegram.send_all(
-                            strategy_messages.strategy_open_message(
-                                book_id, trade, now_price=now_price
-                            )
-                        )
-                    else:
-                        ok, detail = False, "not_sent_dry_run"
+                    ok, detail = portfolio.open_signal(
+                        book_id,
+                        trade,
+                        strategy_messages.strategy_open_message(
+                            book_id, trade, now_price=now_price
+                        ),
+                        send=send,
+                    )
                     trade["alert_open"] = detail
                 elif ev["type"] in ("tp1", "tp2"):
                     level = 1 if ev["type"] == "tp1" else 2
-                    if send:
-                        ok, detail = telegram.send_all(
-                            strategy_messages.strategy_tp_message(book_id, trade, level)
-                        )
-                    else:
-                        ok, detail = False, "not_sent_dry_run"
+                    ok, detail = portfolio.update_signal(
+                        book_id,
+                        trade,
+                        f"tp{level}",
+                        strategy_messages.strategy_tp_message(book_id, trade, level),
+                        send=send,
+                    )
                     trade[f"alert_tp{level}"] = detail
                 elif ev["type"] == "close":
                     closed += 1
                     summary = stratbooks.stats(book)
-                    if send:
-                        ok, detail = telegram.send_all(
-                            strategy_messages.strategy_close_message(book_id, trade, summary)
-                        )
-                    else:
-                        ok, detail = False, "not_sent_dry_run"
+                    ok, detail = portfolio.update_signal(
+                        book_id,
+                        trade,
+                        "close",
+                        strategy_messages.strategy_close_message(book_id, trade, summary),
+                        send=send,
+                    )
                     trade["alert_close"] = detail
 
             book["last_scan"] = out["scan_at"]

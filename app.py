@@ -2,13 +2,15 @@
 
 Endpoints
   GET  /health   -> liveness + what the loops are doing (never a secret)
+  GET  /ready    -> light public readiness: status word + version only
   POST /scan     -> scan right now, alert on anything new, close paper trades
   GET  /signals  -> the last alerts this instance sent
   GET  /paper    -> the paper book: balance, stats, open and closed trades
   GET  /market   -> trend, nearest support/resistance and last price now
   GET  /         -> one-line description
 
-Administration lives in Telegram only (/users, /approve, /block, /unblock);
+Administration lives in Telegram only (/users, /grant, /approve, /block, /unblock,
+/performance, /health);
 there is no admin web page or web admin token.
 
 Background work
@@ -19,6 +21,9 @@ Background work
   * poll loop   - long-polls Telegram for commands and button presses as soon
                   as TELEGRAM_BOT_TOKEN exists, and binds the first private
                   chat that writes as the owner (no TELEGRAM_CHAT_ID needed).
+  * monitor loop- every MONITOR_INTERVAL_MINUTES (5) checks that the scan,
+                  strategy and Telegram loops are alive and alerts the owner
+                  chat once when one breaks and once when it recovers.
 
 It never trades: no MT5, no broker, no orders. Paper only.
 """
@@ -35,6 +40,7 @@ from fastapi.responses import JSONResponse
 
 import bot
 import messages
+import monitor
 import paper
 import providers
 import runner
@@ -44,11 +50,12 @@ import strategy_runner
 import telegram
 import users
 
-VERSION = "2.7"
+VERSION = "2.8"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
 STRATEGY_INTERVAL_MINUTES = int(os.environ.get("STRATEGY_INTERVAL_MINUTES", "5"))
+MONITOR_INTERVAL_MINUTES = monitor.interval_minutes("MONITOR_INTERVAL_MINUTES", 5)
 FRESH_BOOT_HOLD_SECONDS = int(os.environ.get("FRESH_BOOT_HOLD_SECONDS", "600"))
 STATE_RESTORE = store.restore_from_env()
 # A deploy that comes up with neither a state file nor a snapshot in the
@@ -99,7 +106,7 @@ def _seconds_to_next_slot(interval_minutes: int) -> float:
     """Seconds until the next clock slot (120 -> the next even hour)."""
     now = datetime.now(timezone.utc)
     seconds_of_day = now.hour * 3600 + now.minute * 60 + now.second
-    step = max(15, interval_minutes) * 60
+    step = max(15, int(interval_minutes)) * 60
     return max(30.0, step - (seconds_of_day % step))
 
 
@@ -116,9 +123,12 @@ async def _market_loop() -> None:
             _loop_state["last_market_error"] = None
             if telegram.configured():
                 await asyncio.to_thread(
-                    telegram.send_all, messages.market_digest(rows), messages.menu_keyboard()
+                    telegram.send,
+                    messages.market_digest(rows),
+                    messages.admin_menu_keyboard(),
+                    telegram.owner_chat(),
                 )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noua: BLE001
             _loop_state["last_market_error"] = f"{type(exc).__name__}: {exc}"
 
 
@@ -133,7 +143,7 @@ async def _strategy_loop() -> None:
             result = await asyncio.to_thread(strategy_runner.run_once, True)
             _loop_state["last_strategy"] = result["scan_at"]
             _loop_state["last_strategy_error"] = "; ".join(result["errors"]) or None
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noua: BLE001
             _loop_state["last_strategy"] = store.now_iso()
             _loop_state["last_strategy_error"] = f"{type(exc).__name__}: {exc}"
         _loop_state["strategy_runs"] += 1
@@ -165,18 +175,20 @@ async def _poll_loop() -> None:
                 _loop_state["last_command"] = {"at": store.now_iso(), "result": result}
             if updates:
                 await asyncio.to_thread(store.kv_set, "tg_offset", offset)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noua: BLE001
             _loop_state["poll_error"] = f"{type(exc).__name__}: {exc}"
             await asyncio.sleep(5)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI)6
+    monitor.bind(_loop_state, STARTUP_DELAY_SECONDS + BOOT_HOLD_SECONDS)
     tasks = [
         asyncio.create_task(_scan_loop()),
         asyncio.create_task(_strategy_loop()),
         asyncio.create_task(_market_loop()),
         asyncio.create_task(_poll_loop()),
+        asyncio.create_task(monitor.loop()),
     ]
     try:
         yield
@@ -198,231 +210,4 @@ def _iso(ts: int | None) -> str | None:
 def root() -> dict:
     return {
         "service": "MSNR FVG bot",
-        "version": VERSION,
-        "rule": "H1 FVG: mid-gap entry, 0.25 ATR stop behind the gap, 2R target",
-        "scan_interval_minutes": INTERVAL_MINUTES,
-        "market_interval_minutes": MARKET_INTERVAL_MINUTES,
-        "paper_start_balance": paper.START_BALANCE,
-        "never_trades": True,
-        "endpoints": [
-            "/health",
-            "/scan",
-            "/signals",
-            "/paper",
-            "/strategies",
-            "/state",
-            "/market",
-            "/preview",
-            "/selftest",
-        ],
-    }
-
-
-def _users_overview() -> dict:
-    records = users.listing()
-    out = {"total": len(records), "approved": 0, "pending": 0, "blocked": 0}
-    for rec in records:
-        st = "approved" if str(rec.get("id")) == users.admin_id() else str(rec.get("status") or "pending")
-        if st in out:
-            out[st] += 1
-    return out
-
-
-def _strategy_overview() -> dict:
-    out: dict = {}
-    for bid in stratbooks.BOOK_IDS:
-        st = stratbooks.stats(stratbooks.load(bid))
-        out[bid] = {
-            "balance": st["balance"],
-            "closed": st["closed"],
-            "open": st["open"],
-            "pending": st["pending"],
-        }
-    return out
-
-
-@app.get("/health")
-def health() -> JSONResponse:
-    snapshot = runner.status_snapshot(_loop_state)
-    state = store.load()
-    bars = state.get("last_bars") or {}
-    body = dict(snapshot)
-    body.update(
-        {
-            "status": "ok",
-            "version": VERSION,
-            "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "scan_interval_minutes": INTERVAL_MINUTES,
-            "market_interval_minutes": MARKET_INTERVAL_MINUTES,
-            "telegram_token_present": telegram.token_present(),
-            "telegram_configured": telegram.configured(),
-            "owner_chat_id_bound": telegram.owner_bound(),
-            "owner_chat_source": telegram.owner_source(),
-            "owner_chat_id": telegram.owner_chat() or None,
-            "owner_chat_bound_since": telegram.owner_since(),
-            "oanda_key_present": bool(os.environ.get("OANDA_API_TOKEN", "").strip()),
-            "oanda_env": (os.environ.get("OANDA_ENV", "practice") or "practice").strip().lower(),
-            "oanda_instruments": {
-                s: providers.providers_oanda.resolved_instrument(s) for s in bars
-            },
-            "market_key_present": bool(os.environ.get("TWELVEDATA_API_KEY", "").strip()),
-            "last_bars": {s: _iso(t) for s, t in bars.items()},
-            "newest_bar_utc": _iso(max(bars.values())) if bars else None,
-            "strategy_interval_minutes": STRATEGY_INTERVAL_MINUTES,
-            "strategy_runs": _loop_state.get("strategy_runs"),
-            "last_strategy": _loop_state.get("last_strategy"),
-            "last_strategy_error": _loop_state.get("last_strategy_error"),
-            "state_restore": STATE_RESTORE,
-            "startup_hold_seconds": BOOT_HOLD_SECONDS,
-            "maintenance": bot.maintenance_on(),
-            "required_channel": bot.required_channel() or None,
-            "state_seed_present": bool(
-                (os.environ.get("PAPER_STATE_GZ") or os.environ.get("PAPER_STATE_JSON") or "").strip()
-            ),
-            "users": _users_overview(),
-            "strategies": _strategy_overview(),
-        }
-    )
-    return JSONResponse(body)
-
-
-@app.post("/scan")
-async def scan_now() -> JSONResponse:
-    result = await asyncio.to_thread(runner.scan_once, None, True)
-    return JSONResponse(result)
-
-
-@app.get("/scan")
-async def scan_now_get() -> JSONResponse:
-    return await scan_now()
-
-
-@app.get("/signals")
-def signals(limit: int = 20) -> dict:
-    state = store.load()
-    log = state.get("log") or []
-    return {"count": len(log), "signals": log[-max(1, min(limit, 200)):]}
-
-
-@app.get("/paper")
-def paper_state(limit: int = 10) -> dict:
-    book = paper.load()
-    stats = paper.stats(book)
-    return {
-        "balance": stats["balance"],
-        "start_balance": stats["start_balance"],
-        "net": stats["net"],
-        "closed": stats["closed"],
-        "open": stats["open"],
-        "wins": stats["wins"],
-        "losses": stats["losses"],
-        "win_rate": stats["win_rate"],
-        "total_r": stats["total_r"],
-        "curve": stats["curve"][-20:],
-        "open_trades": paper.open_trades(book),
-        "last_trades": paper.last_trades(book, max(1, min(limit, 50))),
-        "reset_on_redeploy": os.environ.get("DATA_DIR", "data") == "data",
-    }
-
-
-@app.get("/strategies")
-def strategies_state(limit: int = 5) -> dict:
-    """Every strategy book: balance, stats, open/pending trades, last trades."""
-    lim = max(1, min(limit, 50))
-    books = [stratbooks.summary(bid, lim) for bid in stratbooks.BOOK_IDS]
-    return {
-        "count": len(books),
-        "books": books,
-        "paper_balance": paper.stats(paper.load())["balance"],
-    }
-
-
-@app.get("/state")
-def state_snapshot() -> dict:
-    """The full runtime state (paper book, alert state, kv, strategy books)."""
-    return store.snapshot()
-
-
-@app.get("/market")
-async def market_now() -> dict:
-    rows = await asyncio.to_thread(runner.market_snapshot)
-    out = {
-        "at": store.now_iso(),
-        "count": len(rows),
-        "market": rows,
-    }
-    if not rows:
-        out["error"] = (store.load().get("last_error") or "no candles")
-    return out
-
-
-@app.get("/bot")
-def bot_state() -> dict:
-    """What the poller has seen; no token, no chat id."""
-    return {
-        "telegram_configured": telegram.configured(),
-        "owner_chat_id_bound": telegram.owner_bound(),
-        "owner_chat_source": telegram.owner_source(),
-        "offset": store.kv_get("tg_offset"),
-        "last_command": _loop_state.get("last_command"),
-        "poll_runs": _loop_state.get("poll_runs"),
-        "poll_updates": _loop_state.get("poll_updates"),
-        "last_poll": _loop_state.get("last_poll"),
-        "poll_error": _loop_state.get("poll_error"),
-    }
-
-
-@app.get("/preview")
-async def preview() -> JSONResponse:
-    """The three owner screens as they will arrive, rendered from live data."""
-    rows = await asyncio.to_thread(runner.market_snapshot)
-    stats = paper.stats(paper.load())
-    return JSONResponse(
-        {
-            "version": VERSION,
-            "at": store.now_iso(),
-            "menu": messages.welcome(),
-            "market": messages.market_digest(rows),
-            "balance": messages.balance_message(stats),
-        }
-    )
-
-
-@app.get("/selftest")
-async def selftest() -> JSONResponse:
-    """Send menu + market + wallet to the bound owner chat and report each result."""
-    if not telegram.configured():
-        return JSONResponse(
-            status_code=409,
-            content={
-                "ok": False,
-                "version": VERSION,
-                "error": "telegram_not_configured",
-                "detail": "no token, or no owner chat bound yet (send /start to the bot)",
-            },
-        )
-    rows = await asyncio.to_thread(runner.market_snapshot)
-    stats = paper.stats(paper.load())
-    screens = [
-        ("menu", messages.welcome(), messages.menu_keyboard()),
-        ("market", messages.market_digest(rows), None),
-        ("balance", messages.balance_message(stats), None),
-    ]
-    results: list[dict] = []
-    for screen, text, keyboard in screens:
-        ok, detail = await asyncio.to_thread(
-            telegram.send, text, keyboard, telegram.owner_chat()
-        )
-        results.append(
-            {"screen": screen, "sent": bool(ok), "detail": detail, "chars": len(text)}
-        )
-    body = {
-        "ok": all(item["sent"] for item in results),
-        "version": VERSION,
-        "at": store.now_iso(),
-        "owner_chat_source": telegram.owner_source(),
-        "sent": results,
-    }
-    if not body["ok"]:
-        body["error"] = next(item["detail"] for item in results if not item["sent"])
-    return JSONResponse(body)
+        "version": VERSION,(€€€€€€€€‰ÉÕ±”ˆè€‰ ÄYèµ¥µ…À•¹ÑÉä°€À¸ÈÔQHÍÑ½À‰•¡¥¹Ñ¡”…À°€ÉHÑ…É•Ðˆ°(€€€€€€€€‰Í…¹}¥¹Ñ•ÉÙ…±}µ¥¹ÕÑ•Ìˆè%9QIY1}5%9UQL°(€€€€€€€€‰µ…É­•Ñ}¥¹Ñ•ÉÙ…±}µ¥¹ÕÑ•Ìˆè5I-Q}%9QIY1}5%9UQL°(€€€€€€€€‰Á…Á•É}ÍÑ…ÉÑ}‰…±…¹”ˆèÁ…Á•È¹MQIQ}	19°(€€€€€€€€‰¹•Ù•É}ÑÉ…‘•ÌˆèQÉÕ”°(€€€€€€€€‰•¹‘Á½¥¹ÑÌˆèl(€€€€€€€€€€€€ˆ½¡•…±Ñ ˆ°(€€€€€€€€€€€€ˆ½Í…¸ˆ°(€€€€€€€€€€€€ˆ½Í¥¹…±Ìˆ°(€€€€€€€€€€€€ˆ½Á…Á•Èˆ°(€€€€€€€€€€€€ˆ½ÍÑÉ…Ñ•¥•Ìˆ°(€€€€€€€€€€€€ˆ½ÍÑ…Ñ”ˆ°(€€€€€€€€€€€€ˆ½µ…É­•Ðˆ°(€€€€€€€€€€€€ˆ½ÁÉ•Ù¥•Üˆ°(€€€€€€€€€€€€ˆ½Í•±™Ñ•ÍÐˆ°(€€€€€€€€€€€€ˆ½É•…‘äˆ°(€€€€€€€t°(€€€ô(()‘•˜}ÕÍ•ÉÍ}½Ù•ÉÙ¥•Ü ¤€´ø‘¥Ðè(€€€É•½É‘Ì€ôÕÍ•ÉÌ¹±¥ÍÑ¥¹œ ¤(€€€½ÕÐ€ôì‰Ñ½Ñ…°ˆè±•¸¡É•½É‘Ì¤°€‰…ÁÁÉ½Ù•ˆè€À°€‰Á•¹‘¥¹œˆè€À°€‰‰±½­•ˆè€À°€‰•áÁ¥É•ˆè€Áô(€€€™½ÈÉ•Œ¥¸É•½É‘Ìè(€€€€€€€ÍÐ€ôÕÍ•ÉÌ¹ÍÑ…ÑÕÌ¡É•Œ¹•Ð ‰¥ˆ¤¤(€€€€€€€¥˜ÍÐ€ôô€‰…‘µ¥¸ˆè(€€€€€€€€€€€ÍÐ€ô€‰…ÁÁÉ½Ù•ˆ(€€€€€€€¥˜ÍÐ¥¸½ÕÐè(€€€€€€€€€€€½ÕÑmÍÑt€¬ô€Ä(€€€É•ÑÕÉ¸½ÕÐ(()‘•˜}ÍÑÉ…Ñ•å}½Ù•ÉÙ¥•Ü ¤€´ø‘¥Ðè(€€€½ÕÐè‘¥Ð€ôíô(€€€™½È‰¥¥¸ÍÑÉ…Ñ‰½½­Ì¹	==-}%Lè(€€€€€€€ÍÐ€ôÍÑÉ…Ñ‰½½­Ì¹ÍÑ…ÑÌ¡ÍÑÉ…Ñ‰½½­Ì¹±½…¡‰¥¤¤(€€€€€€€½ÕÑm‰¥‘t€ôì(€€€€€€€€€€€€‰‰…±…¹”ˆèÍÑl‰‰…±…¹”‰t°(€€€€€€€€€€€€‰±½Í•ˆèÍÑl‰±½Í•‰t°(€€€€€€€€€€€€‰½Á•¸ˆèÍÑl‰½Á•¸‰t°(€€€€€€€€€€€€‰Á•¹‘¥¹œˆèÍÑl‰Á•¹‘¥¹œ‰t°(€€€€€€€ô(€€€É•ÑÕÉ¸½ÕÐ(()…ÁÀ¹•Ð ˆ½¡•…±Ñ ˆ¤)‘•˜¡•…±Ñ  ¤€´ø)M=9I•ÍÁ½¹Í”è(€€€Í¹…ÁÍ¡½Ð€ôÉÕ¹¹•È¹ÍÑ…ÑÕÍ}Í¹…ÁÍ¡½Ð¡}±½½Á}ÍÑ…Ñ”¤(€€€ÍÑ…Ñ”€ôÍÑ½É”¹±½… ¤(€€€‰…ÉÌ€ôÍÑ…Ñ”¹•Ð ‰±…ÍÑ}‰…ÉÌˆ¤½Èíô(€€€‰½‘ä€ô‘¥Ð¡Í¹…ÁÍ¡½Ð¤(€€€‰½‘ä¹ÕÁ‘…Ñ” (€€€€€€€ì(€€€€€€€€€€€€‰ÍÑ…ÑÕÌˆè€‰½¬ˆ°(€€€€€€€€€€€€‰Ù•ÉÍ¥½¸ˆèYIM%=8°(€€€€€€€€€€€€‰Ñ¥µ•}ÕÑŒˆè‘…Ñ•Ñ¥µ”¹¹½Ü¡Ñ¥µ•é½¹”¹ÕÑŒ¤¹¥Í½™½Éµ…Ð¡Ñ¥µ•ÍÁ•Œô‰Í•½¹‘Ìˆ¤°(€€€€€€€€€€€€‰Í…¹}¥¹Ñ•ÉÙ…±}µ¥¹ÕÑ•Ìˆè%9QIY1}5%9UQL°(€€€€€€€€€€€€‰µ…É­•Ñ}¥¹Ñ•ÉÙ…±}µ¥¹ÕÑ•Ìˆè5I-Q}%9QIY1}5%9UQL°(€€€€€€€€€€€€‰Ñ•±•É…µ}Ñ½­•¹}ÁÉ•Í•¹ÐˆèÑ•±•É…´¹Ñ½­•¹}ÁÉ•Í•¹Ð ¤°(€€€€€€€€€€€€‰Ñ•±•É…µ}½¹™¥ÕÉ•ˆèÑ•±•É…´¹½¹™¥ÕÉ• ¤°(€€€€€€€€€€€€‰½Ý¹•É}¡…Ñ}¥‘}‰½Õ¹ˆèÑ•±•É…´¹½Ý¹•É}‰½Õ¹ ¤°(€€€€€€€€€€€€‰½Ý¹•É}¡…Ñ}Í½ÕÉ”ˆèÑ•±•É…´¹½Ý¹•É}Í½ÕÉ” ¤°(€€€€€€€€€€€€‰½Ý¹•É}¡…Ñ}¥ˆèÑ•±•É…´¹½Ý¹•É}¡…Ð ¤½È9½¹”°(€€€€€€€€€€€€‰½Ý¹•É}¡…Ñ}‰½Õ¹‘}Í¥¹”ˆèÑ•±•É…´¹½Ý¹•É}Í¥¹” ¤°(€€€€€€€€€€€€‰½…¹‘…}­•å}ÁÉ•Í•¹Ðˆè‰½½°¡½Ì¹•¹Ù¥É½¸¹•Ð ‰=9}A%}Q=-8ˆ°€ˆˆ¤¹ÍÑÉ¥À ¤¤°(€€€€€€€€€€€€‰½…¹‘…}•¹Øˆè€¡½Ì¹•¹Ù¥É½¸¹•Ð ‰=9}9Xˆ°€‰ÁÉ…Ñ¥”ˆ¤½È€‰ÁÉ…Ñ¥”ˆ¤¹ÍÑÉ¥À ¤¹±½Ý•È ¤°(€€€€€€€€€€€€‰½…¹‘…}¥¹ÍÑÉÕµ•¹ÑÌˆèì(€€€€€€€€€€€€€€€ÌèÁÉ½Ù¥‘•ÉÌ¹ÁÉ½Ù¥‘•ÉÍ}½…¹‘„¹É•Í½±Ù•‘}¥¹ÍÑÉÕµ•¹Ð¡Ì¤™½ÈÌ¥¸‰…ÉÌ(€€€€€€€€€€€ô°(€€€€€€€€€€€€‰µ…É­•Ñ}­•å}ÁÉ•Í•¹Ðˆè‰½½°¡½Ì¹•¹Ù¥É½¸¹•Ð ‰Q]1YQ}A%}-dˆ°€ˆˆ¤¹ÍÑÉ¥À ¤¤°(€€€€€€€€€€€€‰±…ÍÑ}‰…ÉÌˆèíÌè}¥Í¼¡Ð¤™½ÈÌ°Ð¥¸‰…ÉÌ¹¥Ñ•µÌ ¥ô°(€€€€€€€€€€€€‰¹•Ý•ÍÑ}‰…É}ÕÑŒˆè}¥Í¼¡µ…à¡‰…ÉÌ¹Ù…±Õ•Ì ¤¤¤¥˜‰…ÉÌ•±Í”9½¹”°(€€€€€€€€€€€€‰ÍÑÉ…Ñ•å}¥¹Ñ•ÉÙ…±}µ¥¹ÕÑ•ÌˆèMQIQe}%9QIY1}5%9UQL°(€€€€€€€€€€€€‰ÍÑÉ…Ñ•å}ÉÕ¹Ìˆè}±½½Á}ÍÑ…Ñ”¹•Ð ‰ÍÑÉ…Ñ•å}ÉÕ¹Ìˆ¤°(€€€€€€€€€€€€‰±…ÍÑ}ÍÑÉ…Ñ•äˆè}±½½Á}ÍÑ…Ñ”¹•Ð ‰±…ÍÑ}ÍÑÉ…Ñ•äˆ¤°(€€€€€€€€€€€€‰±…ÍÑ}ÍÑÉ…Ñ•å}•ÉÉ½Èˆè}±½½Á}ÍÑ…Ñ”¹•Ð ‰±…ÍÑ}ÍÑÉ…Ñ•å}•ÉÉ½Èˆ¤°(€€€€€€€€€€€€‰ÍÑ…Ñ•}É•ÍÑ½É”ˆèMQQ}IMQ=I°(€€€€€€€€€€€€‰ÍÑ…ÉÑÕÁ}¡½±‘}Í•½¹‘Ìˆè	==Q}!=1}M=9L°(€€€€€€€€€€€€‰µ…¥¹Ñ•¹…¹”ˆè‰½Ð¹µ…¥¹Ñ•¹…¹•}½¸ ¤°(€€€€€€€€€€€€‰É•ÅÕ¥É•‘}¡…¹¹•°ˆè‰½Ð¹É•ÅÕ¥É•‘}¡…¹¹•° ¤½È9½¹”°(€€€€€€€€€€€€‰ÍÑ…Ñ•}Í••‘}ÁÉ•Í•¹Ðˆè‰½½° (€€€€€€€€€€€€€€€€¡½Ì¹•¹Ù¥É½¸¹•Ð ‰AAI}MQQ}hˆ¤½È½Ì¹•¹Ù¥É½¸¹•Ð ‰AAI}MQQ})M=8ˆ¤½È€ˆˆ¤¹ÍÑÉ¥À ¤(€€€€€€€€€€€€¤°(€€€€€€€€€€€€‰ÕÍ•ÉÌˆè}ÕÍ•ÉÍ}½Ù•ÉÙ¥•Ü ¤°(€€€€€€€€€€€€‰ÍÑÉ…Ñ•¥•Ìˆè}ÍÑÉ…Ñ•å}½Ù•ÉÙ¥•Ü ¤°(€€€€€€€€€€€€‰µ½¹¥Ñ½É}¥¹Ñ•ÉÙ…±}µ¥¹ÕÑ•Ìˆè5=9%Q=I}%9QIY1}5%9UQL°(€€€€€€€€€€€€‰µ½¹¥Ñ½Èˆèµ½¹¥Ñ½È¹¡•¬¡}±½½Á}ÍÑ…Ñ”¤°(€€€€€€€ô(€€€€¤(€€€É•ÑÕÉ¸)M=9I•ÍÁ½¹Í”¡‰½‘ä¤(()…ÁÀ¹•Ð ˆ½É•…‘äˆ¤)‘•˜É•…‘ä ¤€´ø)M=9I•ÍÁ½¹Í”è(€€€€ˆˆ‰AÕ‰±¥ŒÉ•…‘¥¹•ÍÌÝ½Éè¹¼‰…±…¹”°¹¼½Õ¹ÑÌ°¹¼¥‘Ì°¹¼Í•É•ÑÌ¸ˆˆˆ(€€€É•ÍÕ±Ð€ôµ½¹¥Ñ½È¹¡•¬¡}±½½Á}ÍÑ…Ñ”¤(€€€‰½‘ä€ôì‰ÍÑ…ÑÕÌˆèÉ•ÍÕ±Ñl‰ÍÑ…ÑÕÌ‰t°€‰Ù•ÉÍ¥½¸ˆèYIM%=9ô(€€€ÍÑ…ÑÕÍ}½‘”€ô€ÔÀÌ¥˜É•ÍÕ±Ñl‰ÍÑ…ÑÕÌ‰t€ôô€‰ÍÑ…±”ˆ•±Í”€ÈÀÀ(€€€É•ÑÕÉ¸)M=9I•ÍÁ½¹Í”¡‰½‘ä°ÍÑ…ÑÕÍ}½‘”õÍÑ…ÑÕÍ}½‘”°¡•…‘•ÉÌõì‰…¡”µ½¹ÑÉ½°ˆè€‰¹¼µÍÑ½É”‰ô¤(()…ÁÀ¹Á½ÍÐ ˆ½Í…¸ˆ¤)…Íå¹Œ‘•˜Í…¹}¹½Ü ¤€´ø)M=9I•ÍÁ½¹Í”è(€€€É•ÍÕ±Ð€ô…Ý…¥Ð…Íå¹¥¼¹Ñ½}Ñ¡É•…¡ÉÕ¹¹•È¹Í…¹}½¹”°9½¹”°QÉÕ”¤(€€€É•ÑÕÉ¸)M=9I•ÍÁ½¹Í”¡É•ÍÕ±Ð¤(()…ÁÀ¹•Ð ˆ½Í…¸ˆ¤)…Íå¹Œ‘•˜Í…¹}¹½Ý}•Ð ¤€´ø)M=9I•ÍÁ½¹Í”è(€€€É•ÑÕÉ¸…Ý…¥ÐÍ…¹}¹½Ü ¤(()…ÁÀ¹•Ð ˆ½Í¥¹…±Ìˆ¤)‘•˜Í¥¹…±Ì¡±¥µ¥Ðè¥¹Ð€ô€ÈÀ¤€´ø‘¥Ðè(€€€ÍÑ…Ñ”€ôÍÑ½É”¹±½… ¤(€€€±½œ€ôÍÑ…Ñ”¹•Ð ‰±½œˆ¤½Èmt(€€€É•ÑÕÉ¸ì‰½Õ¹Ðˆè±•¸¡±½œ¤°€‰Í¥¹…±Ìˆè±½lµµ…à Ä°µ¥¸¡±¥µ¥Ð°€ÈÀÀ¤¤éuô(()…ÁÀ¹•Ð ˆ½Á…Á•Èˆ¤)‘•˜Á…Á•É}ÍÑ…Ñ”¡±¥µ¥Ðè¥¹Ð€ô€ÄÀ¤€´ø‘¥Ðè(€€€‰½½¬€ôÁ…Á•È¹±½… ¤(€€€ÍÑ…ÑÌ€ôÁ…Á•È¹ÍÑ…ÑÌ¡‰½½¬¤(€€€É•ÑÕÉ¸ì(€€€€€€€€‰‰…±…¹”ˆèÍÑ…ÑÍl‰‰…±…¹”‰t°(€€€€€€€€‰ÍÑ…ÉÑ}‰…±…¹”ˆèÍÑ…ÑÍl‰ÍÑ…ÉÑ}‰…±…¹”‰t°(€€€€€€€€‰¹•ÐˆèÍÑ…ÑÍl‰¹•Ð‰t°(€€€€€€€€‰±½Í•ˆèÍÑ…ÑÍl‰±½Í•‰t°(€€€€€€€€‰½Á•¸ˆèÍÑ…ÑÍl‰½Á•¸‰t°(€€€€€€€€‰Ý¥¹ÌˆèÍÑ…ÑÍl‰Ý¥¹Ì‰t°(€€€€€€€€‰±½ÍÍ•ÌˆèÍÑ…ÑÍl‰±½ÍÍ•Ì‰t°(€€€€€€€€‰Ý¥¹}É…Ñ”ˆèÍÑ…ÑÍl‰Ý¥¹}É…Ñ”‰t°(€€€€€€€€‰Ñ½Ñ…±}ÈˆèÍÑ…ÑÍl‰Ñ½Ñ…±}È‰t°(€€€€€€€€‰ÕÉÙ”ˆèÍÑ…ÑÍl‰ÕÉÙ”‰ul´ÈÀét°(€€€€€€€€‰½Á•¹}ÑÉ…‘•ÌˆèÁ…Á•È¹½Á•¹}ÑÉ…‘•Ì¡‰½½¬¤°(€€€€€€€€‰±…ÍÑ}ÑÉ…‘•ÌˆèÁ…Á•È¹±…ÍÑ}ÑÉ…‘•Ì¡‰½½¬°µ…à Ä°µ¥¸¡±¥µ¥Ð°€ÔÀ¤¤¤°(€€€€€€€€‰É•Í•Ñ}½¹}É•‘•Á±½äˆè½Ì¹•¹Ù¥É½¸¹•Ð ‰Q}%Hˆ°€‰‘…Ñ„ˆ¤€ôô€‰‘…Ñ„ˆ°(€€€ô(()…ÁÀ¹•Ð ˆ½ÍÑÉ…Ñ•¥•Ìˆ¤)‘•˜ÍÑÉ…Ñ•¥•Í}ÍÑ…Ñ”¡±¥µ¥Ðè¥¹Ð€ô€Ô¤€´ø‘¥Ðè(€€€€ˆˆ‰Ù•ÉäÍÑÉ…Ñ•ä‰½½¬è‰…±…¹”°ÍÑ…ÑÌ°½Á•¸½Á•¹‘¥¹œÑÉ…‘•Ì°±…ÍÐÑÉ…‘•Ì¸ˆˆˆ(€€€±¥´€ôµ…à Ä°µ¥¸¡±¥µ¥Ð°€ÔÀ¤¤(€€€‰½½­Ì€ômÍÑÉ…Ñ‰½½­Ì¹ÍÕµµ…Éä¡‰¥°±¥´¤™½È‰¥¥¸ÍÑÉ…Ñ‰½½­Ì¹	==-}%Mt(€€€É•ÑÕÉ¸ì(€€€€€€€€‰½Õ¹Ðˆè±•¸¡‰½½­Ì¤°(€€€€€€€€‰‰½½­Ìˆè‰½½­Ì°(€€€€€€€€‰Á…Á•É}‰…±…¹”ˆèÁ…Á•È¹ÍÑ…ÑÌ¡Á…Á•È¹±½… ¤¥l‰‰…±…¹”‰t°(€€€ô(()…ÁÀ¹•Ð ˆ½ÍÑ…Ñ”ˆ¤)‘•˜ÍÑ…Ñ•}Í¹…ÁÍ¡½Ð ¤€´ø‘¥Ðè(€€€€ˆˆ‰Q¡”™Õ±°ÉÕ¹Ñ¥µ”ÍÑ…Ñ”€¡Á…Á•È‰½½¬°…±•ÉÐÍÑ…Ñ”°­Ø°ÍÑÉ…Ñ•ä‰½½­Ì¤¸ˆˆˆ(€€€É•ÑÕÉ¸ÍÑ½É”¹Í¹…ÁÍ¡½Ð ¤(()…ÁÀ¹•Ð ˆ½µ…É­•Ðˆ¤)…Íå¹Œ‘•˜µ…É­•Ñ}¹½Ü ¤€´ø‘¥Ðè(€€€É½ÝÌ€ô…Ý…¥Ð…Íå¹¥¼¹Ñ½}Ñ¡É•…¡ÉÕ¹¹•È¹µ…É­•Ñ}Í¹…ÁÍ¡½Ð¤(€€€½ÕÐ€ôì(€€€€€€€€‰…ÐˆèÍÑ½É”¹¹½Ý}¥Í¼ ¤°(€€€€€€€€‰½Õ¹Ðˆè±•¸¡É½ÝÌ¤°(€€€€€€€€‰µ…É­•ÐˆèÉ½ÝÌ°(€€€ô(€€€¥˜¹½ÐÉ½ÝÌè(€€€€€€€½ÕÑl‰•ÉÉ½È‰t€ô€¡ÍÑ½É”¹±½… ¤¹•Ð ‰±…ÍÑ}•ÉÉ½Èˆ¤½È€‰¹¼…¹‘±•Ìˆ¤(€€€É•ÑÕÉ¸½ÕÐ(()…ÁÀ¹•Ð ˆ½‰½Ðˆ¤)‘•˜‰½Ñ}ÍÑ…Ñ” ¤€´ø‘¥Ðè(€€€€ˆˆ‰]¡…ÐÑ¡”Á½±±•È¡…ÌÍ••¸ì¹¼Ñ½­•¸°¹¼¡…Ð¥¸ˆˆˆ(€€€É•ÑÕÉ¸ì(€€€€€€€€‰Ñ•±•É…µ}½¹™¥ÕÉ•ˆèÑ•±•É…´¹½¹™¥ÕÉ• ¤°(€€€€€€€€‰½Ý¹•É}¡…Ñ}¥‘}‰½Õ¹ˆèÑ•±•É…´¹½Ý¹•É}‰½Õ¹ ¤°(€€€€€€€€‰½Ý¹•É}¡…Ñ}Í½ÕÉ”ˆèÑ•±•É…´¹½Ý¹•É}Í½ÕÉ” ¤°(€€€€€€€€‰½™™Í•ÐˆèÍÑ½É”¹­Ù}•Ð ‰Ñ}½™™Í•Ðˆ¤°(€€€€€€€€‰±…ÍÑ}½µµ…¹ˆè}±½½Á}ÍÑ…Ñ”¹•Ð ‰±…ÍÑ}½µµ…¹ˆ¤°(€€€€€€€€‰Á½±±}ÉÕ¹Ìˆè}±½½Á}ÍÑ…Ñ”¹•Ð ‰Á½±±}ÉÕ¹Ìˆ¤°(€€€€€€€€‰Á½±±}ÕÁ‘…Ñ•Ìˆè}±½½Á}ÍÑ…Ñ”¹•Ð ‰Á½±±}ÕÁ‘…Ñ•Ìˆ¤°(€€€€€€€€‰±…ÍÑ}Á½±°ˆè}±½½Á}ÍÑ…Ñ”¹•Ð ‰±…ÍÑ}Á½±°ˆ¤°(€€€€€€€€‰Á½±±}•ÉÉ½Èˆè}±½½Á}ÍÑ…Ñ”¹•Ð ‰Á½±±}•ÉÉ½Èˆ¤°(€€€ô(()…ÁÀ¹•Ð ˆ½ÁÉ•Ù¥•Üˆ¤)…Íå¹Œ‘•˜ÁÉ•Ù¥•Ü ¤€´ø)M=9I•ÍÁ½¹Í”è(€€€€ˆˆ‰Q¡”Ñ¡É•”½Ý¹•ÈÍÉ••¹Ì…ÌÑ¡•äÝ¥±°…ÉÉ¥Ù”°É•¹‘•É•™É½´±¥Ù”‘…Ñ„¸ˆˆˆ(€€€É½ÝÌ€ô…Ý…¥Ð…Íå¹¥¼¹Ñ½}Ñ¡É•…¡ÉÕ¹¹•È¹µ…É­•Ñ}Í¹…ÁÍ¡½Ð¤(€€€ÍÑ…ÑÌ€ôÁ…Á•È¹ÍÑ…ÑÌ¡Á…Á•È¹±½… ¤¤(€€€É•ÑÕÉ¸)M=9I•ÍÁ½¹Í” (€€€€€€€ì(€€€€€€€€€€€€‰Ù•ÉÍ¥½¸ˆèYIM%=8°(€€€€€€€€€€€€‰…ÐˆèÍÑ½É”¹¹½Ý}¥Í¼ ¤°(€€€€€€€€€€€€‰µ•¹Ôˆèµ•ÍÍ…•Ì¹Ý•±½µ” ¤°(€€€€€€€€€€€€‰µ…É­•Ðˆèµ•ÍÍ…•Ì¹µ…É­•Ñ}‘¥•ÍÐ¡É½ÝÌ¤°(€€€€€€€€€€€€‰‰…±…¹”ˆèµ•ÍÍ…•Ì¹‰…±…¹•}µ•ÍÍ…”¡ÍÑ…ÑÌ¤°(€€€€€€€ô(€€€€¤(()…ÁÀ¹•Ð ˆ½Í•±™Ñ•ÍÐˆ¤)…Íå¹Œ‘•˜Í•±™Ñ•ÍÐ ¤€´ø)M=9I•ÍÁ½¹Í”è(€€€€ˆˆ‰M•¹µ•¹Ô€¬µ…É­•Ð€¬Ý…±±•ÐÑ¼Ñ¡”‰½Õ¹½Ý¹•È¡…Ð…¹É•Á½ÉÐ•… É•ÍÕ±Ð¸ˆˆˆ(€€€¥˜¹½ÐÑ•±•É…´¹½¹™¥ÕÉ• ¤è(€€€€€€€É•ÑÕÉ¸)M=9I•ÍÁ½¹Í” (€€€€€€€€€€€ÍÑ…ÑÕÍ}½‘”ôÐÀä°(€€€€€€€€€€€½¹Ñ•¹Ðõì(€€€€€€€€€€€€€€€€‰½¬ˆè…±Í”°(€€€€€€€€€€€€€€€€‰Ù•ÉÍ¥½¸ˆèYIM%=8°(€€€€€€€€€€€€€€€€‰•ÉÉ½Èˆè€‰Ñ•±•É…µ}¹½Ñ}½¹™¥ÕÉ•ˆ°(€€€€€€€€€€€€€€€€‰‘•Ñ…¥°ˆè€‰¹¼Ñ½­•¸°½È¹¼½Ý¹•È¡…Ð‰½Õ¹å•Ð€¡Í•¹€½ÍÑ…ÉÐÑ¼Ñ¡”‰½Ð¤ˆ°(€€€€€€€€€€€ô°(€€€€€€€€¤(€€€É½ÝÌ€ô…Ý…¥Ð…Íå¹¥¼¹Ñ½}Ñ¡É•…¡ÉÕ¹¹•È¹µ…É­•Ñ}Í¹…ÁÍ¡½Ð¤(€€€ÍÑ…ÑÌ€ôÁ…Á•È¹ÍÑ…ÑÌ¡Á…Á•È¹±½… ¤¤(€€€ÍÉ••¹Ì€ôl(€€€€€€€€ ‰µ•¹Ôˆ°µ•ÍÍ…•Ì¹Ý•±½µ” ¤°µ•ÍÍ…•Ì¹µ•¹Õ}­•å‰½…É ¤¤°(€€€€€€€€ ‰µ…É­•Ðˆ°µ•ÍÍ…•Ì¹µ…É­•Ñ}‘¥•ÍÐ¡É½ÝÌ¤°9½¹”¤°(€€€€€€€€ ‰‰…±…¹”ˆ°µ•ÍÍ…•Ì¹‰…±…¹•}µ•ÍÍ…”¡ÍÑ…ÑÌ¤°9½¹”¤°(€€€t(€€€É•ÍÕ±ÑÌè±¥ÍÑm‘¥Ñt€ômt(€€€™½ÈÍÉ••¸°Ñ•áÐ°­•å‰½…É¥¸ÍÉ••¹Ìè(€€€€€€€½¬°‘•Ñ…¥°€ô…Ý…¥Ð…Íå¹¥¼¹Ñ½}Ñ¡É•… (€€€€€€€€€€€Ñ•±•É…´¹Í•¹°Ñ•áÐ°­•å‰½…É°Ñ•±•É…´¹½Ý¹•É}¡…Ð ¤(€€€€€€€€¤(€€€€€€€É•ÍÕ±ÑÌ¹…ÁÁ•¹ (€€€€€€€€€€€ì‰ÍÉ••¸ˆèÍÉ••¸°€‰Í•¹Ðˆè‰½½°¡½¬¤°€‰‘•Ñ…¥°ˆè‘•Ñ…¥°°€‰¡…ÉÌˆè±•¸¡Ñ•áÐ¥ô(€€€€€€€€¤(€€€‰½‘ä€ôì(€€€€€€€€‰½¬ˆè…±°¡¥Ñ•µl‰Í•¹Ð‰t™½È¥Ñ•´¥¸É•ÍÕ±ÑÌ¤°(€€€€€€€€‰Ù•ÉÍ¥½¸ˆèYIM%=8°(€€€€€€€€‰…ÐˆèÍÑ½É”¹¹½Ý}¥Í¼ ¤°(€€€€€€€€‰½Ý¹•É}¡…Ñ}Í½ÕÉ”ˆèÑ•±•É…´¹½Ý¹•É}Í½ÕÉ” ¤°(€€€€€€€€‰Í•¹ÐˆèÉ•ÍÕ±ÑÌ°(€€€ô(€€€¥˜¹½Ð‰½‘ål‰½¬‰tè(€€€€€€€‰½‘ål‰•ÉÉ½È‰t€ô¹•áÐ¡¥Ñ•µl‰‘•Ñ…¥°‰t™½È¥Ñ•´¥¸É•ÍÕ±ÑÌ¥˜¹½Ð¥Ñ•µl‰Í•¹Ð‰t¤(€€€É•ÑÕÉ¸)M=9I•ÍÁ½¹Í”¡‰½‘ä¤
