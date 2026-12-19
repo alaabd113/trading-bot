@@ -219,6 +219,7 @@ TAG = re.compile(r"<(/?)([A-Za-z]+)>")
 ALLOWED_TAGS = {"b", "i", "code"}
 ARABIC_DIGITS = re.compile(r"[\u0660-\u0669\u06F0-\u06F9]")
 SPACE_THOUSANDS = re.compile(r"\d \d{3}")
+EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u2300-\u23FF]")
 
 
 def sig_dict(signal, **extra) -> dict:
@@ -298,6 +299,12 @@ def audit(text: str) -> list[str]:
         problems.append(f"line over {MAX_LINE} chars")
     if any("━━" in line for line in lines):
         problems.append("box-drawing separator")
+    for line in lines:
+        plain = TAG.sub("", line).replace("\ufe0f", "").replace("\u200d", "")
+        marks = [i for i, ch in enumerate(plain) if EMOJI.match(ch)]
+        if marks and (marks[0] != 0 or len(marks) > 1):
+            problems.append("emoji is not one leading icon")
+            break
     if not lines[-1].startswith("<i>") or not lines[-1].endswith("</i>"):
         problems.append("last line is not the italic note")
     if signal_style:
@@ -659,7 +666,7 @@ check("bot state carries no chat id", "909090" not in json.dumps(bot_payload)
       and "123456" not in json.dumps(bot_payload))
 paper_payload = service.paper_state()
 check("paper payload has the balance", paper_payload["balance"] > 0 and "open_trades" in paper_payload)
-check("version is set", service.VERSION == "2.6")
+check("version is set", service.VERSION == "2.7")
 
 # --------------------------------------------------------------------------- gold strategies
 
@@ -1000,7 +1007,7 @@ check(
         }
     )
     == "market"
-    and "XAUUSD" in sent[-1]["text"]
+    and "XAU/USD" in sent[-1]["text"]
     and sent[-1]["keyboard"] is not None,
     sent[-1]["text"][:80] if sent else "",
 )
@@ -1175,7 +1182,7 @@ pair_read = messages.market_read_message(read_data, "XAUUSD")
 pair_plain = pair_read.replace(messages.FSI, "").replace(messages.PDI, "")
 check(
     "pair market read has price, 4h/1h/15m trends, EMA200, S/R and scenario",
-    all(t in pair_read for t in ("السعر :", "الاتجاه :", "EMA200", "الدعم :", "المقاومة :", "السيناريو :"))
+    all(t in pair_read for t in ("<b>السعر</b>", "<b>الاتجاه</b>", "EMA200", "<b>الدعم والمقاومة</b>", "<b>ميزان السيناريو</b>"))
     and "4س" in pair_plain and "1س" in pair_plain and "15د" in pair_plain
     and "%" in pair_plain,
     pair_read,
@@ -1192,6 +1199,36 @@ check(
     not audit(pair_read),
     str(audit(pair_read)[:4]),
 )
+pair_blocks = pair_read.split("\n\n")
+check(
+    "pair market read is separate blocks with a blank line between each",
+    len(pair_blocks) == 10 and all(block.strip() for block in pair_blocks)
+    and "قراءة السوق" in pair_blocks[0] and "<b>السعر</b>" in pair_blocks[1]
+    and pair_blocks[-1].startswith("<i>"),
+    f"{len(pair_blocks)} blocks",
+)
+check(
+    "every section has its icon heading and the value(s) below it",
+    all(
+        block.split("\n")[0].startswith(tuple("💹🧭📈🎯⚖️📝⏳📡"))
+        and len(block.split("\n")) >= 2
+        for block in pair_blocks[1:-1]
+    ),
+    str([block.split("\n")[0] for block in pair_blocks[1:-1]]),
+)
+check(
+    "market status and plan each have their own heading and one short paragraph",
+    "<b>وضع السوق</b>" in pair_read and "<b>الخطة</b>" in pair_read
+    and len([b for b in pair_blocks if "<b>وضع السوق</b>" in b][0].split("\n")) == 2
+    and len([b for b in pair_blocks if "<b>الخطة</b>" in b][0].split("\n")) == 2,
+    pair_read,
+)
+check(
+    "scenario balance draws both bars with up and down fractions",
+    pair_plain.count("▰") + pair_plain.count("▱") >= 20
+    and "صعود" in pair_plain and "هبوط" in pair_plain,
+    str(pair_plain.count("▰")),
+)
 check(
     "scenario balance is computed and sums to 100",
     read_data["pairs"]["XAUUSD"]["bullish_pct"] + read_data["pairs"]["XAUUSD"]["bearish_pct"] == 100
@@ -1203,14 +1240,30 @@ check(
     read_data["pairs"]["XAUUSD"]["support"] < read_data["pairs"]["XAUUSD"]["price"]
     and read_data["pairs"]["XAUUSD"]["resistance"] > read_data["pairs"]["XAUUSD"]["price"],
 )
+full_pairs = {
+    sym: dict(read_data["pairs"]["XAUUSD"], symbol=sym)
+    for sym in ("US100", "GBPUSD", "USDJPY", "BTCUSD", "XAUUSD")
+}
 all_read = messages.market_read_message(
-    {"at": "2026-12-19T08:00:00+00:00", "provider": "oanda", "pairs": {"XAUUSD": read_data["pairs"]["XAUUSD"], "US100": read_data["pairs"]["XAUUSD"]}},
+    {"at": "2026-12-19T08:00:00+00:00", "provider": "oanda", "pairs": full_pairs},
     None,
 )
 check(
     "all-pairs read lists pairs and passes the rules",
-    "XAUUSD" in all_read and "US100" in all_read and not audit(all_read),
+    "XAU/USD" in all_read and "US100" in all_read and not audit(all_read),
     str(audit(all_read)[:4]),
+)
+check(
+    "all-pairs read is a compact table with one row per pair",
+    "<b>الأصل · السعر · الاتجاه · السيناريو</b>" in all_read
+    and sum(1 for line in all_read.split("\n") if line.startswith("• ")) == 5,
+    all_read,
+)
+order_pos = [all_read.index(messages.CODES[sym]) for sym in ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100")]
+check(
+    "all-pairs read keeps the fixed pair order",
+    order_pos == sorted(order_pos),
+    str(order_pos),
 )
 mk = messages.market_keyboard()
 mk_buttons = [b for row in mk for b in row]
@@ -1220,6 +1273,18 @@ check(
     == {"mkt:XAUUSD", "mkt:BTCUSD", "mkt:USDJPY", "mkt:GBPUSD", "mkt:US100", "mkt:ALL"}
     and all(len(b["text"]) <= 18 for b in mk_buttons),
     str(mk_buttons),
+)
+check(
+    "market keyboard keeps the fixed pair order with all-pairs last",
+    [b["callback_data"] for b in mk_buttons]
+    == ["mkt:XAUUSD", "mkt:BTCUSD", "mkt:USDJPY", "mkt:GBPUSD", "mkt:US100", "mkt:ALL"]
+    and mk_buttons[-1]["text"].startswith("🌐"),
+    str([b["text"] for b in mk_buttons]),
+)
+check(
+    "market keyboard rows hold three pairs at most",
+    all(len(row) <= 3 for row in mk),
+    str([len(row) for row in mk]),
 )
 
 
@@ -1711,5 +1776,228 @@ check(
 resp = client.post("/scan")
 check("/scan still works without a web token", resp.status_code == 200, str(resp.status_code))
 os.environ.pop("ADMIN_TOKEN", None)
+
+# --- v2.7: admin buttons in the menu (no typed commands needed)
+
+admin_kb = messages.admin_menu_keyboard()
+admin_buttons = [b for row in admin_kb for b in row]
+admin_cb = {b["callback_data"] for b in admin_buttons}
+check(
+    "admin menu carries the five admin buttons",
+    {"adm:users", "adm:market", "adm:sim", "adm:maint", "adm:broadcast"} <= admin_cb,
+    str(sorted(admin_cb)),
+)
+check(
+    "admin menu keeps the normal buttons too",
+    {"menu:scan", "menu:market", "menu:balance", "menu:trades", "menu:status"} <= admin_cb,
+)
+check(
+    "admin menu buttons: 18 characters and 64 bytes at most",
+    all(len(b["text"]) <= 18 for b in admin_buttons)
+    and all(len(b["callback_data"].encode()) <= 64 for b in admin_buttons),
+    str([b["text"] for b in admin_buttons]),
+)
+check(
+    "the plain menu carries no admin buttons",
+    not any(b["callback_data"].startswith("adm:") for row in messages.menu_keyboard() for b in row),
+)
+
+sent.clear()
+res = bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/start"}})
+check(
+    "the admin's menu shows the admin buttons",
+    res == "menu"
+    and sent
+    and any(b["callback_data"] == "adm:users" for row in (sent[-1]["keyboard"] or []) for b in row),
+    str(sent[-1].get("keyboard") if sent else None),
+)
+sent.clear()
+res = bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/start"}})
+check(
+    "an approved non-admin menu has no admin buttons",
+    res == "menu"
+    and sent
+    and not any(
+        b["callback_data"].startswith("adm:")
+        for row in (sent[-1]["keyboard"] or [])
+        for b in row
+    ),
+    str(sent[-1].get("keyboard") if sent else None),
+)
+sent.clear()
+res = bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/nope"}})
+check(
+    "an unknown command answers with the admin menu",
+    res == "unknown"
+    and sent
+    and any(
+        b["callback_data"] == "adm:maint"
+        for row in (sent[-1]["keyboard"] or [])
+        for b in row
+    ),
+    f"{res} {sent[-1].get('keyboard') if sent else None}",
+)
+
+_orig_market_read = runner.market_read
+_full_read = {"at": "2026-12-19T08:00:00+00:00", "provider": "oanda", "pairs": full_pairs}
+runner.market_read = lambda symbols=None, symbol=None: (
+    {"at": _full_read["at"], "provider": "oanda", "pairs": {symbol: full_pairs[symbol]}}
+    if symbol and symbol in full_pairs
+    else _full_read
+)
+try:
+    answers.clear()
+    sent.clear()
+    res = bot.handle_update(
+        {
+            "callback_query": {
+                "id": "an1",
+                "data": "adm:market",
+                "message": {"message_id": 41, "chat": {"id": 123456}},
+            }
+        }
+    )
+    check(
+        "admin market button opens the market read with the pair buttons",
+        res == "market"
+        and sent
+        and sent[-1]["keyboard"] == messages.market_keyboard()
+        and "قراءة السوق" in sent[-1]["text"],
+        f"{res} {sent[-1].get('keyboard') if sent else None}",
+    )
+    answers.clear()
+    sent.clear()
+    res = bot.handle_update(
+        {
+            "callback_query": {
+                "id": "an2",
+                "data": "mkt:XAUUSD",
+                "message": {"message_id": 42, "chat": {"id": 555001}},
+            }
+        }
+    )
+    check(
+        "a pair button opens that pair's read with the same keyboard",
+        res == "market"
+        and sent
+        and "<b>السعر</b>" in sent[-1]["text"]
+        and sent[-1]["keyboard"] == messages.market_keyboard(),
+        f"{res} {sent[-1].get('text', '')[:40] if sent else None}",
+    )
+finally:
+    runner.market_read = _orig_market_read
+
+answers.clear()
+sent.clear()
+res = bot.handle_update(
+    {
+        "callback_query": {
+            "id": "an3",
+            "data": "adm:users",
+            "message": {"message_id": 43, "chat": {"id": 123456}},
+        }
+    }
+)
+check(
+    "admin users button opens the users screen with its buttons",
+    res == "admin_users"
+    and sent
+    and any(
+        str(b.get("callback_data", "")).startswith("adm:approve:")
+        for row in (sent[-1]["keyboard"] or [])
+        for b in row
+    ),
+    str(sent[-1].get("keyboard") if sent else None),
+)
+
+answers.clear()
+sent.clear()
+res = bot.handle_update(
+    {
+        "callback_query": {
+            "id": "an4",
+            "data": "adm:sim",
+            "message": {"message_id": 44, "chat": {"id": 123456}},
+        }
+    }
+)
+check(
+    "admin sim button runs /sim and sends the full scenario in order",
+    res == "sim"
+    and len(sent) == 7
+    and "محاكاة" in sent[0]["text"]
+    and sent[1]["text"].startswith("✅ Sell |XAUUSD| Now ("),
+    f"{res} {len(sent)}",
+)
+
+answers.clear()
+sent.clear()
+res = bot.handle_update(
+    {
+        "callback_query": {
+            "id": "an5",
+            "data": "adm:maint",
+            "message": {"message_id": 45, "chat": {"id": 123456}},
+        }
+    }
+)
+check(
+    "admin maintenance button turns maintenance on",
+    res == "maintenance_on" and bot.maintenance_on() is True,
+    f"{res} {bot.maintenance_on()}",
+)
+answers.clear()
+sent.clear()
+res = bot.handle_update(
+    {
+        "callback_query": {
+            "id": "an6",
+            "data": "adm:maint",
+            "message": {"message_id": 46, "chat": {"id": 123456}},
+        }
+    }
+)
+check(
+    "admin maintenance button pressed again turns it off",
+    res == "maintenance_off" and bot.maintenance_on() is False,
+    f"{res} {bot.maintenance_on()}",
+)
+
+answers.clear()
+sent.clear()
+res = bot.handle_update(
+    {
+        "callback_query": {
+            "id": "an7",
+            "data": "adm:broadcast",
+            "message": {"message_id": 47, "chat": {"id": 123456}},
+        }
+    }
+)
+check(
+    "admin broadcast button explains how to send the message",
+    res == "broadcast_help"
+    and sent
+    and "أرسل الرسالة" in sent[-1]["text"]
+    and not audit(sent[-1]["text"]),
+    str(sent[-1]["text"] if sent else None),
+)
+
+answers.clear()
+sent.clear()
+res = bot.handle_update(
+    {
+        "callback_query": {
+            "id": "an8",
+            "data": "adm:market",
+            "message": {"message_id": 48, "chat": {"id": 555001}},
+        }
+    }
+)
+check(
+    "a non-admin pressing the admin market button is refused",
+    res == "admin_only" and not sent,
+    f"{res} {len(sent)}",
+)
 
 print(f"\n{PASSED} checks passed")
