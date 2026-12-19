@@ -2,7 +2,7 @@
 
 Any private chat that sends /start is registered with status ``pending`` and
 gets one short auto reply; only the owner (admin) approves or blocks it from
-Telegram (/approve, /block, /unblock, /users) or from the /admin web page.
+Telegram only (/approve, /block, /unblock, /users); there is no admin web page.
 Alerts and the market digest go to approved chats only.
 
 The list lives in ``data/users.json`` and is part of the state snapshot
@@ -148,6 +148,20 @@ def set_status(chat_id, new_status: str) -> dict | None:
     return rec
 
 
+def set_subscription(chat_id, subscribed: bool) -> dict | None:
+    """Remember whether this chat is subscribed to the required channel."""
+    cid = str(chat_id or "").strip()
+    users = all()
+    rec = users.get(cid)
+    if not rec:
+        return None
+    rec["subscribed"] = bool(subscribed)
+    rec["subscribed_at"] = store.now_iso()
+    users[cid] = rec
+    _save(users)
+    return rec
+
+
 def unblock(chat_id) -> dict | None:
     """Lift a block: back to the status it had before (approved or pending)."""
     rec = get(chat_id)
@@ -161,6 +175,34 @@ def unblock(chat_id) -> dict | None:
     if back not in ("approved", "pending"):
         back = "approved"
     return set_status(chat_id, back)
+
+
+def add_sim(name: str) -> dict | None:
+    """Create (or reuse) a simulated trial account that only the admin sees."""
+    label = str(name or "").strip()[:40]
+    if not label:
+        return None
+    cid = f"sim:{label}"
+    records = all()
+    now = store.now_iso()
+    rec = dict(
+        records.get(cid)
+        or {
+            "id": cid,
+            "status": "pending",
+            "role": "sim",
+            "sim": True,
+            "first_seen": now,
+        }
+    )
+    rec["name"] = label
+    rec["sim"] = True
+    rec["role"] = "sim"
+    rec.setdefault("status", "pending")
+    rec["last_seen"] = now
+    records[cid] = rec
+    _save(records)
+    return rec
 
 
 def listing() -> list[dict]:
