@@ -141,136 +141,71 @@ def _candidates(book_id: str, candles: dict, now_ts: int, cache: dict | None = N
             sig, _diag = cache["alaa"]
         else:
             sig, _diag = strategies.alaa_advanced_signal(data)
-        if cache is not None:
-            cache["alaa"] = (sig, _diag)
-        if sig and _fresh(sig, 60, now_ts) and strategies.risk_cap_ok(sig):
-            out.append(("XAUUSD", sig))
-    return out
+            if cache is not None:
+                cache["alaa"] = (sig, _diag)
+          if sig and _fresh(sig, 60, now_ts) and strategies.rZ\Ú×ØØ\ÛÚÊÚYÊN‚ˆİ]˜\[™
 
-
-def _new_bar(book: dict, book_id: str, symbol: str, candles: dict) -> bool:
-    """True when the book's own interval has a closed bar it has not seen yet."""
-    interval = stratbooks.BOOKS[book_id]["interval"]
-    rows = (candles.get(symbol) or {}).get(interval) or []
-    if not rows:
-        return False
-    last_ts = int(rows[-1]["ts"])
-    seen = (book.get("last_bars") or {}).get(symbol)
-    return seen != last_ts
-
-
-def _mark_bar(book: dict, book_id: str, symbol: str, candles: dict) -> None:
-    interval = stratbooks.BOOKS[book_id]["interval"]
-    rows = (candles.get(symbol) or {}).get(interval) or []
-    if rows:
-        book.setdefault("last_bars", {})[symbol] = int(rows[-1]["ts"])
-
-
-def run_once(send: bool = True) -> dict:
-    with _RUN_LOCK:
-        if store.kv_get("maintenance"):
-            return {
-                "scan_at": store.now_iso(),
-                "books": {},
-                "errors": [],
-                "skipped": "maintenance",
-            }
-        now_ts = int(time.time())
-        out: dict = {"scan_at": store.now_iso(), "books": {}, "errors": []}
-        candles, errors = fetch_all(now_ts)
-        out["errors"] = errors
-        cache: dict = {}
-        for book_id in stratbooks.BOOK_IDS:
-            cfg = stratbooks.BOOK[book_id]
-            book = stratbooks.load(book_id)
-            book_errors = []
-            events: list[dict] = []
-
-            by_symbol = {
-                s: (candles.get(s) or {}).get(cfg["interval"]) or [] for s in cfg["symbols"]
-            }
-            events.extend(stratbooks.advance(book, book_id, by_symbol))
-
-            take = []
-            for symbol in cfg["symbols"]:
-                rows = (candles.get(symbol) or {}).get(cfg["interval"]) or []
-                if not rows:
-                    continue
-                if book_id != "ALAA_ADV" and not _new_bar(book, book_id, symbol, candles):
-                    continue
-                take.append(symbol)
-            if take:
-                for symbol, sig in _candidates(book_id, candles, now_ts, cache):
-                    if symbol not in take:
-                        continue
-                    ev = stratbooks.create_signal(book, book_id, sig, symbol)
-                    if ev:
-                        events.append(ev)
-            for symbol in cfg["symbols"]:
-                _mark_bar(book, book_id, symbol, candles)
-
-            opened = 0
-            closed = 0
-            for ev in events:
-                trade = ev["trade"]
-                if ev["type"] == "open":
-                    opened += 1
-                    rows_now = (
-                        (candles.get(trade["symbol"]) or {}).get(cfg["interval"]) or []
-                    )
-                    now_price = float(rows_now[-1]["close"]) if rows_now else float(trade["entry"])
-                    ok, detail = portfolio.open_signal(
-                        book_id,
-                        trade,
-                        strategy_messages.strategy_open_message(
-                            book_id, trade, now_price=now_price
-                        ),
-                        send=send,
-                    )
-                    trade["alert_open"] = detail
-                elif ev["type"] in ("tp1", "tp2"):
-                    level = 1 if ev["type"] == "tp1" else 2
-                    ok, detail = portfolio.update_signal(
-                        book_id,
-                        trade,
-                        f"tp{level}",
-                        strategy_messages.strategy_tp_message(book_id, trade, level),
-                        send=send,
-                    )
-                    trade[f"alert_tp{level}"] = detail
-                elif ev["type"] == "close":
-                    closed += 1
-                    summary = stratbooks.stats(book)
-                    ok, detail = portfolio.update_signal(
-                        book_id,
-                        trade,
-                        "close",
-                        strategy_messages.strategy_close_message(book_id, trade, summary),
-                        send=send,
-                    )
-                    trade["alert_close"] = detail
-
-            book["last_scan"] = out["scan_at"]
-            book_errors.extend(errors)
-            if book_id == "ALAA_ADV":
-                data = {
-                    tf: _window(candles, "XAUUSD", tf, strategies.NEED[tf])
-                    for tf in strategies.TFS
-                }
-                if "alaa" in cache:
-                    _sig, diag = cache["alaa"]
-                else:
-                    _sig, diag = strategies.alaa_advanced_signal(data)
-                    cache["alaa"] = (_sig, diag)
-                book["diag"] = diag
-            book["last_error"] = "; ".join(book_errors) or None
-            stratbooks.save(book)
-            out["books"][book_id] = {
-                "balance": float(book["balance"]),
-                "open": len(stratbooks.open_trades(book)),
-                "pending": len(stratbooks.pending_orders(book)),
-                "opened": opened,
-                "closed": closed,
-                "error": book["last_error"],
-            }
-        return out
+–UUTÑ‹ÚYÊJBˆ™]\›ˆİ]‚‚™YˆÛ™]×Ø˜\Š›ÛÚÎˆXİ›ÛÚ×ÚYˆİ‹Ş[X›Ûˆİ‹Ø[™\ÎˆXİ
+HOˆ›ÛÛ‚ˆˆˆ•YHÚ[ˆH›ÛÚÉÜÈİÛˆ[\˜[\ÈHÛÜÙY˜\ˆ]\È›İÙY[ˆY]ˆˆˆ‚ˆ[\˜[Hİ˜]›ÛÚÜË“ÓÒÔÖØ›ÛÚ×ÚYVÈš[\˜[—Bˆ›İÜÈH
+Ø[™\Ë™Ù]
+Ş[X›Û
+HÜˆßJK™Ù]
+[\˜[
+HÜˆ×BˆYˆ›İ›İÜÎ‚ˆ™]\›ˆ˜[ÙBˆ\İİÈH[
+›İÜÖËLWVÈÈ—JBˆÙY[ˆH
+›ÛÚË™Ù]
+›\İØ˜\œÈŠHÜˆßJK™Ù]
+Ş[X›Û
+Bˆ™]\›ˆÙY[ˆOH\İİÂ‚‚™YˆÛX\š×Ø˜\Š›ÛÚÎˆXİ›ÛÚ×ÚYˆİ‹Ş[X›Ûˆİ‹Ø[™\ÎˆXİ
+HOˆ›Û™N‚ˆ[\˜[Hİ˜]›ÛÚÜË“ÓÒÔÖØ›ÛÚ×ÚYVÈš[\˜[—Bˆ›İÜÈH
+Ø[™\Ë™Ù]
+Ş[X›Û
+HÜˆßJK™Ù]
+[\˜[
+HÜˆ×BˆYˆ›İÜÎ‚ˆ›ÛÚËœÙ]Y˜][
+›\İØ˜\œÈ‹ßJVÜŞ[X›ÛHH[
+›İÜÖËLWVÈÈ—JB‚‚™Yˆ[—ÛÛ˜ÙJÙ[™ˆ›ÛÛHYJHOˆXİ‚ˆÚ]Ô•S—ÓĞÒÎ‚ˆYˆİÜ™Kšİ—ÙÙ]
+›XZ[[˜[˜ÙHŠN‚ˆ™]\›ˆÂˆœØØ[—Ø]ˆİÜ™K››İ×Ú\ÛÊ
+Kˆ˜›ÛÚÜÈˆßKˆ™\œ›ÜœÈˆ×KˆœÚÚ\Yˆ›XZ[[˜[˜ÙH‹ˆBˆ›İ×İÈH[
+[YK[YJ
+JBˆİ]ˆXİHÈœØØ[—Ø]ˆİÜ™K››İ×Ú\ÛÊ
+K˜›ÛÚÜÈˆßK™\œ›ÜœÈˆ×_BˆØ[™\Ë\œ›ÜœÈH™]ÚØ[
+›İ×İÊBˆİ]È™\œ›ÜœÈ—HH\œ›ÜœÂˆØXÚNˆXİHßBˆ›Üˆ›ÛÚ×ÚY[ˆİ˜]›ÛÚÜË“ÓÒ×ÒQÎ‚ˆÙ™ÈHİ˜]›ÛÚÜË“ÓÒÔÖØ›ÛÚ×ÚYBˆ›ÛÚÈHİ˜]›ÛÚÜË›ØY
+›ÛÚ×ÚY
+Bˆ›ÛÚ×Ù\œ›ÜœÈH×Bˆ]™[Îˆ\İÙXİHH×B‚ˆWÜŞ[X›ÛHÂˆÎˆ
+Ø[™\Ë™Ù]
+ÊHÜˆßJK™Ù]
+Ù™ÖÈš[\˜[—JHÜˆ×H›ÜˆÈ[ˆÙ™ÖÈœŞ[X›ÛÈ—BˆBˆ]™[Ë™^[™
+İ˜]›ÛÚÜË˜Y˜[˜ÙJ›ÛÚË›ÛÚ×ÚYWÜŞ[X›Û
+JB‚ˆZÙHH×Bˆ›ÜˆŞ[X›Û[ˆÙ™ÖÈœŞ[X›ÛÈ—N‚ˆ›İÜÈH
+Ø[™\Ë™Ù]
+Ş[X›Û
+HÜˆßJK™Ù]
+Ù™ÖÈš[\˜[—JHÜˆ×BˆYˆ›İ›İÜÎ‚ˆÛÛ[YBˆYˆ›ÛÚ×ÚYOHSPWĞQˆˆ[™›İÛ™]×Ø˜\Š›ÛÚË›ÛÚ×ÚYŞ[X›ÛØ[™\ÊN‚ˆÛÛ[YBˆZÙK˜\[™
+Ş[X›Û
+BˆYˆZÙN‚ˆ›ÜˆŞ[X›ÛÚYÈ[ˆØØ[™Y]\Ê›ÛÚ×ÚYØ[™\Ë›İ×İËØXÚJN‚ˆYˆŞ[X›Û›İ[ˆZÙN‚ˆÛÛ[YBˆ]ˆHİ˜]›ÛÚÜË˜Ü™X]WÜÚYÛ˜[
+›ÛÚË›ÛÚ×ÚYÚYËŞ[X›Û
+BˆYˆ]‚ˆ]™[Ë˜\[™
+]ŠBˆ›ÜˆŞ[X›Û[ˆÙ™ÖÈœŞ[X›ÛÈ—N‚ˆÛX\š×Ø˜\Š›ÛÚË›ÛÚ×ÚYŞ[X›ÛØ[™\ÊB‚ˆÜ[™YHˆÛÜÙYHˆ›Üˆ]ˆ[ˆ]™[Î‚ˆ˜YHH]–È˜YH—BˆYˆ]–È\H—HOH›Ü[ˆ‚ˆÜ[™Y
+ÏHBˆ›İÜ×Û›İÈH
+ˆ
+Ø[™\Ë™Ù]
+˜YVÈœŞ[X›Û—JHÜˆßJK™Ù]
+Ù™ÖÈš[\˜[—JHÜˆ×Bˆ
+Bˆ›İ×ÜšXÙHH›Ø]
+›İÜ×Û›İÖËLWVÈ˜ÛÜÙH—JHYˆ›İÜ×Û›İÈ[ÙH›Ø]
+˜YVÈ™[H—JBˆÚË]Z[HÜ›Û[Ë›Ü[—ÜÚYÛ˜[
+ˆ›ÛÚ×ÚYˆ˜YKˆİ˜]YŞWÛY\ÜØYÙ\Ëœİ˜]YŞWÛÜ[—ÛY\ÜØYÙJˆ›ÛÚ×ÚY˜YK›İ×ÜšXÙO[›İ×ÜšXÙBˆ
+KˆÙ[™\Ù[™ˆ
+Bˆ˜YVÈ˜[\ÛÜ[ˆ—HH]Z[ˆ[Yˆ]–È\H—H[ˆ
+H‹ˆŠN‚ˆ]™[HHYˆ]–È\H—HOHHˆ[ÙH‚ˆÚË]Z[HÜ›Û[Ë\]WÜÚYÛ˜[
+ˆ›ÛÚ×ÚYˆ˜YKˆˆÛ]™[H‹ˆİ˜]YŞWÛY\ÜØYÙ\Ëœİ˜]YŞWİÛY\ÜØYÙJ›ÛÚ×ÚY˜YK]™[
+KˆÙ[™\Ù[™ˆ
+Bˆ˜YVÙˆ˜[\İÛ]™[H—HH]Z[ˆ[Yˆ]–È\H—HOH˜ÛÜÙH‚ˆÛÜÙY
+ÏHBˆİ[[X\HHİ˜]›ÛÚÜËœİ]Ê›ÛÚÊBˆÚË]Z[HÜ›Û[Ë\]WÜÚYÛ˜[
+ˆ›ÛÚ×ÚYˆ˜YKˆ˜ÛÜÙH‹ˆİ˜]YŞWÛY\ÜØYÙ\Ëœİ˜]YŞWØÛÜÙWÛY\ÜØYÙJ›ÛÚ×ÚY˜YKİ[[X\JKˆÙ[™\Ù[™ˆ
+Bˆ˜YVÈ˜[\ØÛÜÙH—HH]Z[‚ˆ›ÛÚÖÈ›\İÜØØ[ˆ—HHİ]ÈœØØ[—Ø]—Bˆ›ÛÚ×Ù\œ›ÜœË™^[™
+\œ›ÜœÊBˆYˆ›ÛÚ×ÚYOHSPWĞQˆ‚ˆ]HHÂˆˆİÚ[™İÊØ[™\Ë–UUTÑ‹‹İ˜]YÚY\Ë“‘QQİ—JBˆ›Üˆˆ[ˆİ˜]YÚY\Ë•”ÂˆBˆYˆ˜[XHˆ[ˆØXÚN‚ˆÜÚYËXYÈHØXÚVÈ˜[XH—Bˆ[ÙN‚ˆÜÚYËXYÈHİ˜]YÚY\Ë˜[XWØY˜[˜ÙYÜÚYÛ˜[
+]JBˆØXÚVÈ˜[XH—HH
+ÜÚYËXYÊBˆ›ÛÚÖÈ™XYÈ—HHXYÂˆ›ÛÚÖÈ›\İÙ\œ›Üˆ—HHÈ‹š›Ú[Š›ÛÚ×Ù\œ›ÜœÊHÜˆ›Û™Bˆİ˜]›ÛÚÜËœØ]™J›ÛÚÊBˆİ]È˜›ÛÚÜÈ—VØ›ÛÚ×ÚYHHÂˆ˜˜[[˜ÙHˆ›Ø]
+›ÛÚÖÈ˜˜[[˜ÙH—JKˆ›Ü[ˆˆ[Šİ˜]›ÛÚÜË›Ü[—İ˜Y\Ê›ÛÚÊJKˆœ[™[™Èˆ[Šİ˜]›ÛÚÜËœ[™[™×ÛÜ™\œÊ›ÛÚÊJKˆ›Ü[™YˆÜ[™Yˆ˜ÛÜÙYˆÛÜÙYˆ™\œ›Üˆˆ›ÛÚÖÈ›\İÙ\œ›Üˆ—KˆBˆ™]\›ˆİ]
