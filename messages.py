@@ -792,25 +792,39 @@ def pair_market_blocks(p: dict, provider: str, stamp_text: str) -> list[str]:
     ]
 
 
+READ_TREND_ARROW = {
+    "up": "صاعد ⬆️",
+    "down": "هابط ⬇️",
+    "range": "عرضي ➡️",
+    None: "—",
+}
+
+
+def _read_trends_inline(pair: dict) -> str:
+    """The legacy one-line trend: "4س هابط ⬇️ · 1س عرضي ➡️ · 15د هابط ⬇️"."""
+    parts = []
+    for tf in ("4h", "1h", "15m"):
+        label = READ_TF_AR[tf]
+        word = READ_TREND_ARROW.get((pair.get("trends") or {}).get(tf), "—")
+        parts.append(f"{iso(label)} {word}")
+    return " · ".join(parts)
+
+
 def all_pairs_blocks(pairs: dict, provider: str, stamp_text: str) -> list[str]:
-    """A compact table of every pair, always in the fixed order."""
-    blocks = ["🌐 <b>قراءة السوق — كل الأزواج</b>"]
-    rows = ["<b>الأصل · السعر · الاتجاه · السيناريو</b>"]
+    """The legacy all-pairs lines: one line per pair, in the fixed order."""
+    lines = []
     for sym in PAIR_ORDER:
         p = pairs.get(sym)
         if not p:
             continue
-        trend = READ_TREND.get((p.get("trends") or {}).get("1h"), "—")
-        rows.append(
-            f"• {name(sym)} — {price(p['price'], sym)} · {trend} · "
-            f"صاعد {iso(_pct(p.get('bullish_pct')))}"
+        lines.append(
+            f"✅ {code(sym)} : {code(price_text(p['price'], sym))} · "
+            f"{_read_trends_inline(p)} · صاعد {iso(str(p['bullish_pct']) + '%')}"
         )
-    if len(rows) == 1:
-        blocks.append("⚠️ لا بيانات متاحة الآن")
-    else:
-        blocks.append("\n".join(rows))
-    blocks.append(f"📡 <b>المصدر</b>\n{code(provider)} · {code(stamp_text)} برلين")
-    return blocks
+    if not lines:
+        lines = ["⚠️ لا بيانات متاحة الآن"]
+    lines.append(f"✅ المصدر : {code(provider)} · {code(stamp_text)} برلين")
+    return lines
 
 
 def market_read_message(data: dict, pair: str | None = None) -> str:
@@ -820,12 +834,12 @@ def market_read_message(data: dict, pair: str | None = None) -> str:
     if pair and pair in pairs:
         blocks = pair_market_blocks(pairs[pair], provider, stamp_text)
         return "\n\n".join(blocks) + f"\n\n{DISCLAIMER}"
-    blocks = all_pairs_blocks(pairs, provider, stamp_text)
-    note = (
-        f"<i>الاتجاه على {iso('1س')} · توافق الشموع؛ ليس احتمال ربح · ورقي فقط؛ "
-        "النتائج غير مضمونة</i>"
+    lines = all_pairs_blocks(pairs, provider, stamp_text)
+    return notice(
+        "📊 قراءة السوق |كل الأزواج|",
+        lines,
+        "توافق الشموع؛ ليس احتمال ربح · ورقي فقط؛ النتائج غير مضمونة",
     )
-    return "\n\n".join(blocks) + f"\n\n{note}"
 
 
 # --------------------------------------------------------------------------- subscription, performance, monitoring
