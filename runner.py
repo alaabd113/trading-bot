@@ -30,7 +30,7 @@ def _drop_forming(candles: list[dict], interval: str) -> list[dict]:
     """Ignore the bar still being built, so a fill is judged on a closed bar."""
     if not USE_LAST_CLOSED_BAR or len(candles) < 2:
         return candles
-    minutes = {"1h": 60, "5m": 5}.get(interval, 60)
+    minutes = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}.get(interval, 60)
     now = datetime.now(timezone.utc).timestamp()
     last = candles[-1]["ts"]
     if last + minutes * 60 > now:
@@ -52,6 +52,18 @@ def _candles(symbols: list[str]) -> tuple[dict[str, list[dict]], list[str]]:
 def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
     symbols = symbols or providers.symbols()
     with _SCAN_LOCK:
+        if store.kv_get("maintenance"):
+            return {
+                "scan_at": store.now_iso(),
+                "provider": providers.provider_name(),
+                "symbols": {},
+                "signals": [],
+                "closed": [],
+                "errors": [],
+                "new_signals": 0,
+                "skipped": "maintenance",
+                "paper": paper.stats(paper.load()),
+            }
         state = store.load()
         seen = set(state["seen"])
         book = paper.load()
@@ -88,10 +100,12 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 trade = paper.open_from_signal(book, sig)
                 if trade:
                     changed_book = True
+                now_price = float(candles[-1]["close"])
                 if send:
                     ok, detail = telegram.send_all(
-                        messages.signal_message(sig, trade),
+                        messages.signal_message(sig, trade, now_price=now_price),
                         keyboard=messages.signal_keyboard(sig.key),
+                        admin_keyboard=messages.admin_signal_keyboard(sig.key),
                     )
                 else:
                     ok, detail = False, "not_sent_dry_run"
@@ -148,6 +162,30 @@ def market_snapshot() -> list[dict]:
         state["last_error"] = "; ".join(errors)
         store.save(state)
     return rows
+
+
+def market_read(symbols: list[str] | None = None, symbol: str | None = None) -> dict:
+    """A multi-timeframe read (4h/1h/15m) from the bot's own provider candles."""
+    wanted = [symbol] if symbol else (symbols or providers.symbols())
+    out: dict = {
+        "at": store.now_iso(),
+        "provider": providers.provider_name(),
+        "pairs": {},
+        "errors": [],
+    }
+    for sym in wanted:
+        by_tf: dict[str, list[dict]] = {}
+        for tf in market.READ_TFS:
+            try:
+                by_tf[tf] = _drop_forming(providers.fetch_candles(sym, tf), tf)
+            except Exception as exc:  # noqa: BLE001
+                out["errors"].append(f"{sym} {tf}: {type(exc).__name__}: {exc}")
+                by_tf[tf] = []
+        try:
+            out["pairs"][sym] = market.read_pair(sym, by_tf)
+        except Exception as exc:  # noqa: BLE001
+            out["errors"].append(f"{sym}: {type(exc).__name__}: {exc}")
+    return out
 
 
 def status_snapshot(loop: dict | None = None) -> dict:
