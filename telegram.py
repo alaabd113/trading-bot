@@ -181,21 +181,87 @@ def send(text: str, keyboard: list | None = None, chat_id: str | None = None) ->
     return False, _scrub(data.get("description") or "send_failed")
 
 
-def send_all(text: str, keyboard: list | None = None) -> tuple[bool, str]:
+def maintenance_on() -> bool:
+    """True while the admin has switched the bot's alerts/scan off."""
+    try:
+        return bool(store.kv_get("maintenance"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def required_channel() -> str | None:
+    """The channel every non-admin user must join, or None when off.
+
+    An explicit value in the state wins (an empty string means the admin
+    switched it off even if CHANNEL_ID is set in the environment).
+    """
+    try:
+        data = store.kv()
+    except Exception:  # noqa: BLE001
+        data = {}
+    if "required_channel" in data:
+        value = str(data.get("required_channel") or "").strip()
+        return value or None
+    env = os.environ.get("CHANNEL_ID", "").strip()
+    return env or None
+
+
+def get_chat_member(chat_id, user_id) -> tuple[bool, str]:
+    """Whether user_id is in the channel (creator/admin/member/restricted-member)."""
+    try:
+        uid = int(str(user_id).strip())
+    except (TypeError, ValueError):
+        return False, "bad_user_id"
+    data = _api("getChatMember", {"chat_id": str(chat_id), "user_id": uid})
+    if not data.get("ok"):
+        return False, _scrub(data.get("description") or "get_chat_member_failed")
+    result = data.get("result") or {}
+    status = str(result.get("status") or "").lower()
+    if status in ("creator", "administrator", "member"):
+        return True, status
+    if status == "restricted" and result.get("is_member"):
+        return True, status
+    return False, status or "not_member"
+
+
+def subscribed_to_channel(chat_id, channel: str | None = None) -> bool:
+    """Live membership check for alerts: admin always passes, channel off too."""
+    channel = channel if channel is not None else required_channel()
+    if not channel:
+        return True
+    if users.is_admin(chat_id):
+        return True
+    ok, _detail = get_chat_member(channel, chat_id)
+    return ok
+
+
+def send_all(
+    text: str, keyboard: list | None = None, admin_keyboard: list | None = None
+) -> tuple[bool, str]:
     """Send one message to every approved chat (the admin included).
 
     Pending and blocked chats never get alerts or digests; the owner chat is
-    always among the recipients. Returns (sent, detail) for the whole batch.
+    always among the recipients. While maintenance is on nothing goes out, and
+    when a channel is required only members of that channel receive alerts.
     """
     if not _token():
         return False, "telegram_not_configured"
+    if maintenance_on():
+        return False, "maintenance"
     targets = users.approved_ids()
+    channel = required_channel()
+    if channel:
+        targets = [cid for cid in targets if subscribed_to_channel(cid, channel)]
     if not targets:
         return False, "telegram_not_configured"
     sent_any = False
     last = "send_failed"
+    admin = users.admin_id()
     for target in targets:
-        ok, detail = send(text, keyboard, chat_id=target)
+        keys = keyboard
+        if admin_keyboard and str(target) == str(admin):
+            keys = list(keyboard or []) + list(admin_keyboard)
+        ok, detail = send(text, keys, chat_id=target)
         if ok:
             sent_any = True
         else:
