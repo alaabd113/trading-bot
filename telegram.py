@@ -175,6 +175,9 @@ def send(text: str, keyboard: list | None = None, chat_id: str | None = None) ->
     }
     if keyboard:
         payload["reply_markup"] = {"inline_keyboard": keyboard}
+    if not users.is_admin(target):
+        # subscribers' signals cannot be forwarded or saved by them
+        payload["protect_content"] = True
     data = _api("sendMessage", payload)
     if data.get("ok"):
         return True, "sent"

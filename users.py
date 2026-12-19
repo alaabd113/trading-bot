@@ -1,9 +1,17 @@
-"""Bot users: who may use the bot, who is waiting, who is blocked.
+"""Bot users: who may use the bot, who is waiting, who is blocked, subscriptions.
 
 Any private chat that sends /start is registered with status ``pending`` and
 gets one short auto reply; only the owner (admin) approves or blocks it from
-Telegram only (/approve, /block, /unblock, /users); there is no admin web page.
-Alerts and the market digest go to approved chats only.
+Telegram only (/approve, /block, /unblock, /users, /grant); there is no admin
+web page. Alerts and the market digest go to approved chats whose subscription
+is active only.
+
+Subscriptions are time-boxed: /approve (or the activation button) starts a
+30-day subscription and stores its end in ``until`` (epoch seconds);
+/grant <id> <days> adds days on top of an active one or starts from now;
+an expired subscription stops deliveries while the record stays registered
+and shows as ``expired`` (derived from ``until``, never a second status field).
+A record approved before subscriptions existed (no ``until``) stays active.
 
 The list lives in ``data/users.json`` and is part of the state snapshot
 (``GET /state`` and ``PAPER_STATE_GZ``), so it survives a redeploy the same way
@@ -17,11 +25,14 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import store
 
 STATUSES = ("pending", "approved", "blocked")
+GRANT_DAYS = 30
+MAX_GRANT_DAYS = 3650
 
 
 def _file() -> Path:
@@ -76,8 +87,44 @@ def is_admin(chat_id) -> bool:
     return bool(cid) and cid == admin_id()
 
 
+# --------------------------------------------------------------------------- subscription
+
+
+def until_of(rec: dict | None) -> int | None:
+    """The subscription's end (epoch seconds), or None for a legacy record."""
+    until = (rec or {}).get("until")
+    if until in (None, ""):
+        return None
+    try:
+        return int(float(until))
+    except (TypeError, ValueError):
+        return None
+
+
+def active(rec: dict | None) -> bool:
+    """True while this record may receive alerts (admin is handled separately)."""
+    rec = rec or {}
+    if rec.get("sim"):
+        return False
+    if str(rec.get("status") or "") != "approved":
+        return False
+    until = until_of(rec)
+    if until is None:
+        return True
+    return until > time.time()
+
+
+def effective(rec: dict | None) -> str:
+    """The status a record shows: pending | approved | expired | blocked."""
+    rec = rec or {}
+    st = str(rec.get("status") or "pending")
+    if st == "approved" and not rec.get("sim") and not active(rec):
+        return "expired"
+    return st if st in STATUSES else "pending"
+
+
 def status(chat_id) -> str | None:
-    """admin | approved | pending | blocked, or None for an unknown chat."""
+    """admin | approved | expired | pending | blocked, or None for an unknown chat."""
     cid = str(chat_id or "").strip()
     if not cid:
         return None
@@ -86,8 +133,7 @@ def status(chat_id) -> str | None:
     rec = get(cid)
     if not rec:
         return None
-    st = str(rec.get("status") or "pending")
-    return st if st in STATUSES else "pending"
+    return effective(rec)
 
 
 def is_allowed(chat_id) -> bool:
@@ -122,13 +168,39 @@ def register(chat_id, username=None, first_name=None, last_name=None) -> dict:
     return rec
 
 
+def grant(chat_id, days: int = GRANT_DAYS) -> dict | None:
+    """Start or extend a subscription by *days*. Blocked/admin/sim refused."""
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= days <= MAX_GRANT_DAYS):
+        return None
+    cid = str(chat_id or "").strip()
+    if not cid.isdecimal() or is_admin(cid):
+        return None
+    records = all()
+    rec = records.get(cid)
+    if not rec or rec.get("sim") or rec.get("status") == "blocked":
+        return None
+    now = int(time.time())
+    current = until_of(rec) or 0
+    rec["status"] = "approved"
+    rec["until"] = max(now, current) + days * 86400
+    rec["approved_at"] = store.now_iso()
+    rec["granted_days"] = days
+    records[cid] = rec
+    _save(records)
+    return rec
+
+
 def set_status(chat_id, new_status: str) -> dict | None:
-    """Approve or block a registered chat; the admin can never be blocked."""
+    """Approve (30 days), block or pause a registered chat; the admin is safe."""
     if new_status not in STATUSES:
         return None
     cid = str(chat_id or "").strip()
-    users = all()
-    rec = users.get(cid)
+    records = all()
+    rec = records.get(cid)
     if not rec:
         return None
     if is_admin(cid):
@@ -136,15 +208,17 @@ def set_status(chat_id, new_status: str) -> dict | None:
             return None
         rec["status"] = "approved"
         rec["role"] = "admin"
-        users[cid] = rec
-        _save(users)
+        records[cid] = rec
+        _save(records)
         return rec
+    if new_status == "approved":
+        return grant(cid, GRANT_DAYS)
     if new_status == "blocked" and rec.get("status") != "blocked":
         rec["status_before_block"] = rec.get("status") or "pending"
     rec["status"] = new_status
     rec[f"{new_status}_at"] = store.now_iso()
-    users[cid] = rec
-    _save(users)
+    records[cid] = rec
+    _save(records)
     return rec
 
 
@@ -163,7 +237,7 @@ def set_subscription(chat_id, subscribed: bool) -> dict | None:
 
 
 def unblock(chat_id) -> dict | None:
-    """Lift a block: back to the status it had before (approved or pending)."""
+    """Lift a block: back to the status it had before, without touching ``until``."""
     rec = get(chat_id)
     if not rec:
         return None
@@ -171,10 +245,18 @@ def unblock(chat_id) -> dict | None:
         return set_status(chat_id, "approved")
     if rec.get("status") != "blocked":
         return rec
-    back = rec.get("status_before_block") or "approved"
+    back = rec.get("status_before_block") or "pending"
     if back not in ("approved", "pending"):
-        back = "approved"
-    return set_status(chat_id, back)
+        back = "pending"
+    records = all()
+    rec = records.get(str(chat_id).strip())
+    if not rec:
+        return None
+    rec["status"] = back
+    rec["unblocked_at"] = store.now_iso()
+    records[str(chat_id).strip()] = rec
+    _save(records)
+    return rec
 
 
 def add_sim(name: str) -> dict | None:
@@ -221,12 +303,12 @@ def listing() -> list[dict]:
 
 
 def approved_ids() -> list[str]:
-    """Every chat that receives alerts: the admin first, then approved users."""
+    """Chats that receive alerts: the admin first, then active subscribers."""
     out: list[str] = []
     admin = admin_id()
     if admin:
         out.append(admin)
     for cid, rec in all().items():
-        if rec.get("status") == "approved" and cid not in out:
+        if cid.isdecimal() and cid not in out and active(rec):
             out.append(cid)
     return out
