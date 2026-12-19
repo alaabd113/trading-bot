@@ -89,7 +89,7 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 if trade:
                     changed_book = True
                 if send:
-                    ok, detail = telegram.send(
+                    ok, detail = telegram.send_all(
                         messages.signal_message(sig, trade),
                         keyboard=messages.signal_keyboard(sig.key),
                     )
@@ -108,7 +108,7 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
             summary = paper.stats(book)
             for trade in closed:
                 if send:
-                    ok, detail = telegram.send(messages.close_message(trade, summary))
+                    ok, detail = telegram.send_all(messages.close_message(trade, summary))
                 else:
                     ok, detail = False, "not_sent_dry_run"
                 trade["alert"] = detail

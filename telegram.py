@@ -3,7 +3,9 @@
 The bot token comes from the environment only (TELEGRAM_BOT_TOKEN). The owner's
 chat is TELEGRAM_CHAT_ID when that is set; otherwise the first private chat that
 writes to the bot is saved as ``owner_chat_id`` in the store and used from then
-on for everything the bot sends. Any other chat is ignored and never answered.
+on. ``send`` goes to one chat (the owner by default); ``send_all`` goes to every
+approved chat from ``users`` (the owner included), which is what alerts and the
+market digest use — pending and blocked chats never receive them.
 
 The store also keeps ``owner_chat_bound_since`` (UTC ISO) next to the chat id, so
 /health can show how long this instance's binding has been alive — useful
@@ -21,6 +23,7 @@ import time
 import httpx
 
 import store
+import users
 
 API = "https://api.telegram.org"
 TIMEOUT = float(os.environ.get("TELEGRAM_HTTP_TIMEOUT", "20"))
@@ -178,9 +181,36 @@ def send(text: str, keyboard: list | None = None, chat_id: str | None = None) ->
     return False, _scrub(data.get("description") or "send_failed")
 
 
-def edit(message_id: int, text: str, keyboard: list | None = None) -> tuple[bool, str]:
+def send_all(text: str, keyboard: list | None = None) -> tuple[bool, str]:
+    """Send one message to every approved chat (the admin included).
+
+    Pending and blocked chats never get alerts or digests; the owner chat is
+    always among the recipients. Returns (sent, detail) for the whole batch.
+    """
+    if not _token():
+        return False, "telegram_not_configured"
+    targets = users.approved_ids()
+    if not targets:
+        return False, "telegram_not_configured"
+    sent_any = False
+    last = "send_failed"
+    for target in targets:
+        ok, detail = send(text, keyboard, chat_id=target)
+        if ok:
+            sent_any = True
+        else:
+            last = detail
+    return (True, "sent") if sent_any else (False, last)
+
+
+def edit(
+    message_id: int,
+    text: str,
+    keyboard: list | None = None,
+    chat_id: str | None = None,
+) -> tuple[bool, str]:
     """Replace one message's text (and buttons) in place."""
-    target = owner_chat()
+    target = str(chat_id or owner_chat()).strip()
     if not _token() or not target:
         return False, "telegram_not_configured"
     payload: dict = {

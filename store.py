@@ -103,6 +103,7 @@ def snapshot() -> dict:
     """The whole runtime state as one JSON-able dict (/state, backups)."""
     import paper  # local import: paper imports store
     import stratbooks
+    import users
 
     return {
         "version": 1,
@@ -110,6 +111,7 @@ def snapshot() -> dict:
         "paper": paper.load(),
         "store": load(),
         "kv": kv(),
+        "users": users.all(),
         "strategies": {bid: stratbooks.load(bid) for bid in stratbooks.BOOK_IDS},
     }
 
@@ -149,6 +151,10 @@ def restore_from_env() -> str:
         _write_json(_file(), payload["store"])
     if isinstance(payload.get("kv"), dict):
         _write_json(_kv_file(), payload["kv"])
+    if isinstance(payload.get("users"), dict):
+        import users
+
+        users.replace_all(payload["users"])
     strategies = payload.get("strategies")
     if isinstance(strategies, dict):
         sdir = data_dir() / "strategies"
