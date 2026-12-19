@@ -165,8 +165,15 @@ def _log_entry(key: str) -> dict | None:
 # --------------------------------------------------------------------------- actions
 
 
+def menu_keys(chat_id=None) -> list[list[dict]]:
+    """The owner gets the admin row too; everyone else gets the plain menu."""
+    if users.is_admin(chat_id):
+        return messages.admin_menu_keyboard()
+    return messages.menu_keyboard()
+
+
 def action_menu(chat_id=None) -> str:
-    telegram.send(messages.welcome(), keyboard=messages.menu_keyboard(), chat_id=chat_id)
+    telegram.send(messages.welcome(), keyboard=menu_keys(chat_id), chat_id=chat_id)
     return "menu"
 
 
@@ -380,6 +387,39 @@ def sim_messages() -> list[str]:
     return out
 
 
+def run_sim(label: str, chat_id=None) -> str:
+    """Create a trial account and send the admin the whole scenario in order."""
+    label = str(label or "").strip()
+    admin_chat = chat_id or users.admin_id()
+    if not label:
+        telegram.send(
+            messages.block(
+                "⚠️ <b>ناقص اسم المحاكاة</b>",
+                [f"الاستخدام: {messages.code('/sim الاسم')}"],
+                "<i>يضيف حساب تجريبي ويرسل لك كل رسائله بالترتيب</i>",
+            ),
+            chat_id=admin_chat,
+        )
+        return "sim_usage"
+    rec = users.add_sim(label)
+    sequence = sim_messages()
+    telegram.send(
+        messages.block(
+            "🧪 <b>محاكاة حساب تجريبي</b>",
+            [
+                f"الاسم: {_safe(label)}",
+                f"المعرّف: {messages.code(rec['id'])}",
+                f"الرسائل: {messages.code(len(sequence))}",
+            ],
+            "<i>هذه الرسائل بالترتيب كما يستلمها الحساب التجريبي</i>",
+        ),
+        chat_id=admin_chat,
+    )
+    for text in sequence:
+        telegram.send(text, chat_id=admin_chat)
+    return "sim"
+
+
 def handle_admin_command(word: str, args: list[str], chat_id=None) -> str:
     target = str(args[0]).strip() if args else ""
     if word == "/users":
@@ -462,35 +502,7 @@ def handle_admin_command(word: str, args: list[str], chat_id=None) -> str:
         )
         return "channel_on"
     if word == "/sim":
-        label = " ".join(args).strip()
-        if not label:
-            telegram.send(
-                messages.block(
-                    "⚠️ <b>ناقص اسم المحاكاة</b>",
-                    [f"الاستخدام: {messages.code('/sim الاسم')}"],
-                    "<i>يضيف حساب تجريبي ويرسل لك كل رسائله بالترتيب</i>",
-                ),
-                chat_id=chat_id,
-            )
-            return "sim_usage"
-        rec = users.add_sim(label)
-        admin_chat = chat_id or users.admin_id()
-        sequence = sim_messages()
-        telegram.send(
-            messages.block(
-                "🧪 <b>محاكاة حساب تجريبي</b>",
-                [
-                    f"الاسم: {_safe(label)}",
-                    f"المعرّف: {messages.code(rec['id'])}",
-                    f"الرسائل: {messages.code(len(sequence))}",
-                ],
-                "<i>هذه الرسائل بالترتيب كما يستلمها الحساب التجريبي</i>",
-            ),
-            chat_id=admin_chat,
-        )
-        for text in sequence:
-            telegram.send(text, chat_id=admin_chat)
-        return "sim"
+        return run_sim(" ".join(args).strip(), chat_id)
 
     if not target:
         telegram.send(
@@ -537,7 +549,7 @@ def _run_command(word: str, chat_id) -> str:
     action = COMMANDS.get(word)
     if not action:
         telegram.send(
-            "🤖 اختر من الأزرار 👇", keyboard=messages.menu_keyboard(), chat_id=chat_id
+            "🤖 اختر من الأزرار", keyboard=menu_keys(chat_id), chat_id=chat_id
         )
         return "unknown"
     return ACTIONS[action](chat_id)
@@ -698,6 +710,33 @@ def handle_callback(callback: dict) -> str:
         if action == "trades":
             telegram.answer_callback(callback_id, "🔄")
             return action_trades(chat_id)
+        if action == "market":
+            telegram.answer_callback(callback_id, "📡")
+            return action_market(chat_id)
+        if action == "sim":
+            telegram.answer_callback(callback_id, "🧪")
+            return run_sim("تجربة", chat_id)
+        if action == "maint":
+            telegram.answer_callback(callback_id, "🛠️")
+            return handle_admin_command(
+                "/maintenance", ["off" if maintenance_on() else "on"], chat_id
+            )
+        if action == "broadcast":
+            telegram.answer_callback(callback_id, "📢")
+            recipients = len(_broadcast_targets())
+            telegram.send(
+                messages.block(
+                    "📢 <b>البث للمعتمدين</b>",
+                    [
+                        "أرسل الرسالة هنا كما هي وبتنشر لكل المعتمدين",
+                        f"أو استخدم {messages.code('/say النص')}",
+                        f"المستلمون: {messages.code(recipients)}",
+                    ],
+                    "<i>المنتظرون والموقوفون لا يستلمون</i>",
+                ),
+                chat_id=chat_id,
+            )
+            return "broadcast_help"
         telegram.answer_callback(callback_id, "زر غير معروف")
         return "bad_button"
 
