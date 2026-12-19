@@ -241,6 +241,12 @@ def admin_menu_keyboard() -> list[list[dict]]:
             {"text": "📢 بث", "callback_data": "adm:broadcast"},
         ]
     )
+    rows.append(
+        [
+            {"text": "📈 الأداء", "callback_data": "adm:perf"},
+            {"text": "🩺 الصحة", "callback_data": "adm:health"},
+        ]
+    )
     return rows
 
 
@@ -258,8 +264,19 @@ def admin_signal_keyboard(key: str) -> list[list[dict]]:
     return [[{"text": "🔒 إغلاق", "callback_data": f"adm:close:{key}"[:64]}]]
 
 
+def _still_active(rec: dict) -> bool:
+    """True when a record may receive alerts right now."""
+    until = rec.get("until")
+    if until in (None, ""):
+        return True
+    try:
+        return float(until) > datetime.now(timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return False
+
+
 def admin_users_keyboard(records: list[dict], admin_id: str | None = None) -> list[list[dict]]:
-    """Approve / block / unblock buttons per user (admin-only message)."""
+    """Subscription buttons per user: activate/renew 30 days, block, unblock."""
     rows: list[list[dict]] = []
     admin = str(admin_id if admin_id is not None else (os.environ.get("TELEGRAM_CHAT_ID", "") or ""))
     for rec in records[:10]:
@@ -267,10 +284,14 @@ def admin_users_keyboard(records: list[dict], admin_id: str | None = None) -> li
         if not cid or cid == admin:
             continue
         st = str(rec.get("status") or "pending")
+        if st == "approved" and not _still_active(rec):
+            st = "expired"
         row: list[dict] = []
-        if st != "approved":
-            row.append({"text": "✅ تفعيل", "callback_data": f"adm:approve:{cid}"[:64]})
-        if st != "blocked":
+        if st == "pending":
+            row.append({"text": "✅ تفعيل 30 يوم", "callback_data": f"adm:approve:{cid}"[:64]})
+            row.append({"text": "⛔ إيقاف", "callback_data": f"adm:block:{cid}"[:64]})
+        elif st in ("approved", "expired"):
+            row.append({"text": "🔄 تجديد 30", "callback_data": f"adm:renew:{cid}"[:64]})
             row.append({"text": "⛔ إيقاف", "callback_data": f"adm:block:{cid}"[:64]})
         else:
             row.append({"text": "↩️ رفع الإيقاف", "callback_data": f"adm:unblock:{cid}"[:64]})
@@ -805,3 +826,220 @@ def market_read_message(data: dict, pair: str | None = None) -> str:
         "النتائج غير مضمونة</i>"
     )
     return "\n\n".join(blocks) + f"\n\n{note}"
+
+
+# --------------------------------------------------------------------------- subscription, performance, monitoring
+
+
+def expired_message(until=None) -> str:
+    """Answer to a registered chat whose subscription has ended."""
+    fields = []
+    if until:
+        fields.append(f"انتهى: {code(stamp(until))} برلين")
+    fields.append("التجديد من الأدمن")
+    return block(
+        "🔒 <b>انتهى الاشتراك</b>",
+        fields,
+        "<i>ما عاد يوصلك إشارات قبل التجديد</i>",
+    )
+
+
+STATUS_WORD = {
+    "ok": "طبيعي",
+    "stale": "متأخر",
+    "degraded": "فيه أخطاء",
+    "starting": "يبدأ",
+    "maintenance": "صيانة",
+}
+
+MONITOR_FIELDS = {
+    "last_run": "فحص المسح",
+    "last_strategy": "الاستراتيجيات",
+    "last_poll": "اتصال تلغرام",
+}
+
+MONITOR_ERRORS = {
+    "last_error": "خطأ المسح",
+    "last_strategy_error": "خطأ الاستراتيجيات",
+    "poll_error": "خطأ تلغرام",
+}
+
+
+def _error_lines(state: dict, result: dict) -> list[str]:
+    lines = []
+    for key in result.get("errors") or []:
+        raw = " ".join(str(state.get(key) or "").split())[:60]
+        lines.append(f"{MONITOR_ERRORS.get(key, 'خطأ')}: {code(raw or '—')}")
+    return lines
+
+
+def monitor_alert(result: dict, state: dict | None = None, recovered: bool = False, at=None) -> str:
+    """The owner alert: one when a loop breaks, one when it is back."""
+    state = state or {}
+    fields = [f"الحالة: {code(result.get('status') or '—')}"]
+    if not recovered:
+        late = [MONITOR_FIELDS.get(k, k) for k in result.get("missing") or []]
+        if late:
+            fields.append("متأخر: " + " · ".join(late))
+        fields.extend(_error_lines(state, result))
+    if at:
+        fields.append(f"الوقت: {code(stamp(at))} برلين")
+    if recovered:
+        return block("✅ <b>البوت رجع طبيعي</b>", fields, "<i>تنبيه تلقائي — كل الحلقات شغالة</i>")
+    return block("🩺 <b>تعطل جزء من البوت</b>", fields, "<i>تنبيه تلقائي — رح يوصلك لما ترجع</i>")
+
+
+def health_message(result: dict, state: dict | None = None, at=None) -> str:
+    """Admin-only engine health screen."""
+    state = state or {}
+    word = STATUS_WORD.get(result.get("status") or "", "—")
+    fields = [f"المحرك: {word}"]
+    for field, label in MONITOR_FIELDS.items():
+        value = state.get(field)
+        fields.append(f"{label}: {code(stamp(value)) if value else '—'}")
+    late = [MONITOR_FIELDS.get(k, k) for k in result.get("missing") or []]
+    if late:
+        fields.append("متأخر: " + " · ".join(late))
+    error_lines = _error_lines(state, result)
+    fields.extend(error_lines or ["الأخطاء: لا شيء"])
+    if at:
+        fields.append(f"الوقت: {code(stamp(at))} برلين")
+    return block("🩺 <b>صحة البوت</b>", fields, f"<i>خاص بالأدمن · فحص كل {iso('5')} دقائق</i>")
+
+
+def performance_message(books: list[dict]) -> str:
+    """Admin-only performance: balance, trades, win rate, total R, 24-point curve."""
+    fields: list[str] = []
+    for book in books:
+        raw_name = str(book.get("name") or book.get("id") or "-")
+        if any(ch.isascii() and ch.isalnum() for ch in raw_name):
+            name_text = iso(raw_name)
+        else:
+            name_text = escape(raw_name)
+        if fields:
+            fields.append("")
+        fields.append(f"🔹 <b>{name_text}</b> {code(book.get('id') or '')}")
+        fields.append(f"الرصيد: {money(book.get('balance') or 0.0)}")
+        fields.append(
+            f"الصفقات: {code(book.get('closed') or 0)} مغلقة · {code(book.get('open') or 0)} مفتوحة"
+        )
+        fields.append(
+            f"نسبة الربح: {code(percent(book.get('wins') or 0, book.get('closed') or 0))}"
+        )
+        fields.append(f"مجموع {code('R')}: {code(signed(book.get('total_r') or 0.0) + 'R')}")
+        curve = [float(v) for v in (book.get("curve") or [])][-24:]
+        curve_text = f"<code>{iso(sparkline(curve))}</code>" if len(curve) > 1 else "—"
+        fields.append(f"المنحنى: {curve_text}")
+    if not fields:
+        fields = ["لا محافظ"]
+    return block("📈 <b>أداء المحافظ</b>", fields, f"<i>آخر {iso('24')} رصيداً لكل محفظة · خاص بالأدمن</i>")
+
+
+# --------------------------------------------------------------------------- subscriber club
+
+
+def members_keyboard() -> list[list[dict]]:
+    """The subscriber menu: market, my signals, my wallet, membership, sessions."""
+    return [
+        [
+            {"text": "📡 السوق", "callback_data": "menu:market"},
+            {"text": "📡 صفقاتي", "callback_data": "menu:signals"},
+        ],
+        [
+            {"text": "💰 محفظتي", "callback_data": "menu:wallet"},
+            {"text": "🔑 اشتراكي", "callback_data": "menu:membership"},
+        ],
+        [{"text": "🗓 جلسة الذهب", "callback_data": "menu:sessions"}],
+    ]
+
+
+def members_welcome(balance: float, pending: bool = False, chat_id=None) -> str:
+    """Welcome / pending reply for a subscriber, with their starting balance."""
+    fields = [
+        f"رصيدك الافتراضي: {money(balance)}",
+        f"رأس المال عند البداية: {money(1000)}",
+        "",
+        "📡 تابع إشارات الدخول والوقف من «صفقاتي»",
+        f"🎯 تُحسب النتيجة عند الهدف الأول {iso('Tp1')} فقط",
+        "الأهداف الإضافية اختيارية ولا تغيّر رصيدك",
+        "",
+        "📒 بعد الإغلاق تشوف الحركة والأثر بالدولار",
+    ]
+    if pending:
+        fields += ["", "⏳ طلبك بانتظار موافقة الإدارة"]
+        if chat_id:
+            fields.append(f"رقمك: {code(chat_id)}")
+    return block(
+        "👋 <b>أهلاً فيك في بوت الإشارات</b>",
+        fields,
+        "<i>محاكاة تعليمية. لا إيداع ولا سحب ولا ربح مضمون.</i>",
+    )
+
+
+def membership_message(chat_id, state_word: str, until=None) -> str:
+    fields = [f"الرقم: {code(chat_id)}", f"الحالة: {state_word}"]
+    if until:
+        fields.append(f"الانتهاء: {code(stamp(until))} برلين")
+    return block("🔑 <b>اشتراكك</b>", fields, "<i>للتجديد راسل الأدمن</i>")
+
+
+def expired_message(until=None) -> str:
+    """Answer to a registered chat whose subscription has ended."""
+    fields = []
+    if until:
+        fields.append(f"انتهى: {code(stamp(until))} برلين")
+    fields.append("التجديد من الأدمن")
+    return block(
+        "🔒 <b>انتهى الاشتراك</b>",
+        fields,
+        "<i>ما عاد يوصلك إشارات قبل التجديد</i>",
+    )
+
+
+def wallet_message(stats: dict) -> str:
+    fields = [
+        f"رصيدك: {money(stats['balance'])}",
+        f"نتيجتك: {signed_money(stats['net'])}",
+        f"الصفقات المحسومة: {code(stats['closed'])}",
+        f"الفوز/الخسارة: {code(str(stats['wins']) + ' / ' + str(stats['losses']))}",
+        f"نسبة النجاح: {code(percent(stats['wins'], stats['closed']))}",
+        f"المفتوحة: {code(stats['open'])}",
+    ]
+    return block(
+        "📒 <b>محفظتي الافتراضية</b>",
+        fields,
+        f"<i>البداية {money(1000)} — تُحسب النتيجة عند الهدف الأول {iso('Tp1')} مرة واحدة.</i>",
+    )
+
+
+def signals_keyboard(page: int, has_prev: bool, has_next: bool) -> list[list[dict]]:
+    row = []
+    if has_prev:
+        row.append({"text": "السابق", "callback_data": f"feed:{max(0, page - 1)}"})
+    if has_next:
+        row.append({"text": "التالي", "callback_data": f"feed:{page + 1}"})
+    return [row] if row else []
+
+
+def signals_list_message(cards: list[str], admin: bool = False) -> str:
+    """A page of member cards (or the owner's feed), each card already complete."""
+    title = "📡 <b>المفتوحة وآخر الإغلاقات</b>" if admin else "📡 <b>صفقاتي</b>"
+    if not cards:
+        return block(title, ["لا توجد إشارات بعد"], "<i>تظهر هنا الإشارات التي وصلتك</i>")
+    return title + "\n\n" + "\n\n".join(cards)
+
+
+def sessions_message(info: dict) -> str:
+    fields = [
+        f"الوقت: {code(info.get('now_local') or '—')} برلين",
+        f"السوق: {info.get('state_word') or '—'}",
+    ]
+    if info.get("reopen_local"):
+        fields.append(f"العودة المتوقعة: {code(info['reopen_local'])} برلين")
+    for label in ("طوكيو", "لندن", "نيويورك"):
+        fields.append(f"{label}: {code((info.get('clocks') or {}).get(label, '—'))}")
+    return block(
+        "🗓 <b>جلسة الذهب</b>",
+        fields,
+        "<i>توقيت استرشادي وفق جدول OANDA. قد تختلف العطل وساعات الوسيط.</i>",
+    )
