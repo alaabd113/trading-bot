@@ -844,19 +844,6 @@ def expired_message(until=None) -> str:
     )
 
 
-def expired_message(until=None) -> str:
-    """Answer to a registered chat whose subscription has ended."""
-    fields = []
-    if until:
-        fields.append(f"انتهى: {code(stamp(until))} برلين")
-    fields.append("التجديد من الأدمن")
-    return block(
-        "🔒 <b>انتهى الاشتراك</b>",
-        fields,
-        "<i>ما عاد يوصلك إشارات قبل التجديد</i>",
-    )
-
-
 STATUS_WORD = {
     "ok": "طبيعي",
     "stale": "متأخر",
@@ -994,6 +981,19 @@ def membership_message(chat_id, state_word: str, until=None) -> str:
     if until:
         fields.append(f"الانتهاء: {code(stamp(until))} برلين")
     return block("🔑 <b>اشتراكك</b>", fields, "<i>للتجديد راسل الأدمن</i>")
+
+
+def expired_message(until=None) -> str:
+    """Answer to a registered chat whose subscription has ended."""
+    fields = []
+    if until:
+        fields.append(f"انتهى: {code(stamp(until))} برلين")
+    fields.append("التجديد من الأدمن")
+    return block(
+        "🔒 <b>انتهى الاشتراك</b>",
+        fields,
+        "<i>ما عاد يوصلك إشارات قبل التجديد</i>",
+    )
 
 
 def wallet_message(stats: dict) -> str:
