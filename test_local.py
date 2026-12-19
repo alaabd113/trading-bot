@@ -108,6 +108,14 @@ check(
     f"{(sig.target - sig.entry) / (sig.entry - sig.stop):.3f}R",
 )
 
+risk_buy = sig.entry - sig.stop
+check(
+    "Tp2 is 3R and Tp3 is 4R on a buy",
+    abs(sig.tp2 - (sig.entry + 3 * risk_buy)) < 0.05
+    and abs(sig.tp3 - (sig.entry + 4 * risk_buy)) < 0.05,
+    f"{sig.tp2} / {sig.tp3}",
+)
+
 candles_sell = bearish_fill_series()
 sell = scanner.detect("XAUUSD", "1h", candles_sell)
 check("bearish gap detected once", len(sell) == 1, f"got {len(sell)}")
@@ -115,6 +123,13 @@ sig_sell = sell[0]
 check("bearish direction", sig_sell.direction == "sell", sig_sell.direction)
 check("sell entry is the midpoint", abs(sig_sell.entry - 198.7) < 0.05, f"entry {sig_sell.entry}")
 check("sell stop above the gap", sig_sell.stop > 199.4, f"stop {sig_sell.stop}")
+risk_sell = sig_sell.stop - sig_sell.entry
+check(
+    "Tp2 is 3R and Tp3 is 4R on a sell",
+    abs(sig_sell.tp2 - (sig_sell.entry - 3 * risk_sell)) < 0.05
+    and abs(sig_sell.tp3 - (sig_sell.entry - 4 * risk_sell)) < 0.05,
+    f"{sig_sell.tp2} / {sig_sell.tp3}",
+)
 
 # --------------------------------------------------------------------------- paper
 
@@ -123,6 +138,7 @@ book = paper.fresh()
 check("starts at 1 000", book["balance"] == 1000.0, f"{book['balance']}")
 trade = paper.open_from_signal(book, sig)
 check("trade opened", trade is not None and trade["status"] == "open")
+check("closing stays on Tp1 (2R), not Tp2/Tp3", trade["target"] == sig.target, str(trade["target"]))
 check("risks 1% of the balance", abs(trade["risk_usd"] - 10.0) < 0.001, f"{trade['risk_usd']}")
 check("gold-equivalent lot is reported", trade["gold_lot"] > 0, f"{trade['gold_lot']:.3f} lot")
 check("same signal never opens twice", paper.open_from_signal(book, sig) is None)
@@ -224,64 +240,79 @@ def sig_dict(signal, **extra) -> dict:
     return data
 
 
+ARABIC_CHAR = re.compile(r"[\u0600-\u06FF]")
+SIGNAL_HEADER = re.compile(r"^(✅|👎|➖) (Buy|Sell|WIN|LOSS|FLAT|Tp1|Tp2) \|[A-Z0-9]+\|")
+
+
 def audit(text: str) -> list[str]:
     """Every rule the owner asked for, on one rendered message."""
     problems: list[str] = []
-    stack: list[str] = []
-    depth = 0
-    pos = 0
+    lines = text.split("\n")
+    signal_style = bool(SIGNAL_HEADER.match(lines[0])) if lines else False
+    for line in lines:
+        stack: list[str] = []
+        depth = 0
+        pos = 0
+        check_bare = (not signal_style) or bool(ARABIC_CHAR.search(line))
 
-    def chunk(body: str, in_code: bool) -> None:
-        nonlocal depth
-        for char in body:
-            if char == messages.FSI:
-                depth += 1
-            elif char == messages.PDI:
-                depth -= 1
-                if depth < 0:
-                    problems.append("PDI without FSI")
-            elif char.isascii() and char.isalnum() and not (in_code or depth > 0):
-                problems.append(f"bare {char!r} outside an isolate")
+        def chunk(body: str, in_code: bool) -> None:
+            nonlocal depth
+            for char in body:
+                if char == messages.FSI:
+                    depth += 1
+                elif char == messages.PDI:
+                    depth -= 1
+                    if depth < 0:
+                        problems.append("PDI without FSI")
+                elif check_bare and char.isascii() and char.isalnum() and not (in_code or depth > 0):
+                    problems.append(f"bare {char!r} outside an isolate")
 
-    for match in TAG.finditer(text):
-        chunk(text[pos : match.start()], "code" in stack)
-        pos = match.end()
-        closing, tag = match.group(1), match.group(2).lower()
-        if tag not in ALLOWED_TAGS:
-            problems.append(f"tag <{tag}>")
-        if closing:
-            if not stack or stack[-1] != tag:
-                problems.append(f"unbalanced </{tag}>")
+        for match in TAG.finditer(line):
+            chunk(line[pos : match.start()], "code" in stack)
+            pos = match.end()
+            closing, tag = match.group(1), match.group(2).lower()
+            if tag not in ALLOWED_TAGS:
+                problems.append(f"tag <{tag}>")
+            if closing:
+                if not stack or stack[-1] != tag:
+                    problems.append(f"unbalanced </{tag}>")
+                else:
+                    stack.pop()
             else:
-                stack.pop()
-        else:
-            stack.append(tag)
-    chunk(text[pos:], "code" in stack)
+                stack.append(tag)
+        chunk(line[pos:], "code" in stack)
+        if stack:
+            problems.append(f"unclosed {stack}")
+        if depth != 0:
+            problems.append(f"isolate depth {depth}")
 
-    if stack:
-        problems.append(f"unclosed {stack}")
-    if depth != 0:
-        problems.append(f"isolate depth {depth}")
     if ARABIC_DIGITS.search(text):
         problems.append("Arabic-Indic digit")
     if "**" in text or "__" in text or "`" in text:
         problems.append("Markdown")
     if SPACE_THOUSANDS.search(text.replace("<code>", "").replace("</code>", "")):
         problems.append("space thousands separator")
-
-    lines = text.split("\n")
-    if "<b>" not in lines[0]:
-        problems.append("no bold title")
-    if len(lines) < 4 or lines[1] != "":
-        problems.append("no blank line after the title")
-    if not lines[-1].startswith("<i>") or not lines[-1].endswith("</i>"):
-        problems.append("last line is not the italic note")
     if "\n\n\n" in text:
         problems.append("double blank line")
     if any(len(line) > MAX_LINE for line in lines):
         problems.append(f"line over {MAX_LINE} chars")
     if any("━━" in line for line in lines):
         problems.append("box-drawing separator")
+    if not lines[-1].startswith("<i>") or not lines[-1].endswith("</i>"):
+        problems.append("last line is not the italic note")
+    if signal_style:
+        if "" in lines:
+            problems.append("blank line in signal layout")
+        if not all(line.startswith(("✅ ", "👎 ", "➖ ")) for line in lines[:-1]):
+            problems.append("signal line without its icon")
+    elif "<b>" in lines[0]:
+        if len(lines) < 4 or lines[1] != "":
+            problems.append("no blank line after the title")
+    else:
+        if "" in lines:
+            problems.append("blank line in notice")
+        if not lines or not lines[0].strip():
+            problems.append("no notice header")
     return problems
 
 
@@ -346,40 +377,77 @@ check(
     all(text.count(messages.FSI) == text.count(messages.PDI) for text in sample.values()),
 )
 check(
-    "every template is one block: title, gap, fields, gap, note",
-    all(text.split("\n")[1] == "" and text.split("\n")[-1].startswith("<i>")
+    "every template ends with the italic note",
+    all(text.split("\n")[-1].startswith("<i>") and text.split("\n")[-1].endswith("</i>")
         for text in sample.values()),
 )
 
 signal_text = sample["signal"]
+sig_lines = signal_text.split("\n")
 check(
-    "signal title reads إشارة جديدة with the pair",
-    "إشارة جديدة" in signal_text.split("\n")[0] and "XAU/USD" in signal_text.split("\n")[0],
-    signal_text.split("\n")[0],
+    "signal header is the Buy |XAUUSD| Now (...) line",
+    sig_lines[0].startswith("✅ Buy |XAUUSD| Now (") and sig_lines[0].endswith(")"),
+    sig_lines[0],
 )
 check(
-    "signal carries the six fields",
-    all(
-        label in signal_text
-        for label in ("الاتجاه:", "الدخول:", "الوقف:", "الهدف:", "المخاطرة:", "الجلسة/الوقت:")
-    ),
+    "signal has Tp1/Tp2/Tp3/Sl lines in order",
+    sig_lines[1].startswith("✅ Tp1 : ")
+    and sig_lines[2].startswith("✅ Tp2 : ")
+    and sig_lines[3].startswith("✅ Tp3 : ")
+    and sig_lines[4].startswith("👎 Sl : "),
     signal_text,
 )
 check(
-    "signal direction is an arrow",
-    "⬆️ شراء" in signal_text and "⬇️ بيع" in messages.signal_message(sig_sell),
+    "signal note says Tp2/Tp3 are extra and Tp1 is official",
+    "Tp2/Tp3" in sig_lines[-1] and "Tp1" in sig_lines[-1] and "إضافي" in sig_lines[-1],
+    sig_lines[-1],
+)
+check(
+    "sell signal says Sell with the pair",
+    messages.signal_message(sig_sell).split("\n")[0].startswith("✅ Sell |XAUUSD| Now ("),
+    messages.signal_message(sig_sell).split("\n")[0],
 )
 check("signal price keeps two decimals", "101.30" in signal_text, signal_text)
+check(
+    "signal header uses the live price when given",
+    messages.signal_message(sig, trade, now_price=102.3).split("\n")[0].endswith("(102.30)"),
+    messages.signal_message(sig, trade, now_price=102.3).split("\n")[0],
+)
 
 close_text = sample["close_win"]
-check("close message says ربح", "ربح" in close_text, close_text)
-check("close message says خسارة when it loses", "خسارة" in sample["close_loss"])
+check(
+    "win close header is WIN |XAUUSD| Tp1 (...)",
+    close_text.split("\n")[0].startswith("✅ WIN |XAUUSD| Tp1 ("),
+    close_text.split("\n")[0],
+)
+check(
+    "loss close header is LOSS |XAUUSD| Sl (...)",
+    sample["close_loss"].split("\n")[0].startswith("👎 LOSS |XAUUSD| Sl ("),
+    sample["close_loss"].split("\n")[0],
+)
+close_plain = close_text.replace(messages.FSI, "").replace(messages.PDI, "")
+check(
+    "win close says the target was hit",
+    "تحقق Tp1" in close_plain,
+    close_text,
+)
+check(
+    "loss close says the stop was hit with no target",
+    "انضرب الوقف — ما تحقق ولا هدف" in sample["close_loss"],
+    sample["close_loss"],
+)
 check(
     "close message carries entry, exit, $, R, balance and win rate",
     all(
         token in close_text
-        for token in ("الدخول:", "الخروج:", "+19.90 $", "+1.99R", "1,019.90 $", "نسبة النجاح:")
+        for token in ("✅ Entry : ", "✅ Exit : ", "+19.90 $", "+1.99R", "1,019.90 $", "نسبة النجاح:")
     ),
+    close_text,
+)
+check(
+    "close fields are one per line",
+    all(any(token in line for line in close_text.split("\n"))
+        for token in ("Entry : ", "Exit : ", "Pnl : ", "R : ", "Balance : ")),
     close_text,
 )
 check("money uses a comma and two decimals", "1,019.90" in close_text and "1 019" not in close_text)
@@ -468,6 +536,15 @@ def fake_edit(message_id, text, keyboard=None, chat_id=None):
 telegram.send = fake_send
 telegram.edit = fake_edit
 telegram.answer_callback = lambda callback_id, text="": answers.append(text)
+member_status: dict[str, bool] = {}
+
+
+def fake_get_chat_member(chat_id, user_id):
+    ok = bool(member_status.get(str(user_id)))
+    return ok, ("member" if ok else "left")
+
+
+telegram.get_chat_member = fake_get_chat_member
 
 import bot  # noqa: E402  (patched telegram is what it uses)
 
@@ -498,8 +575,8 @@ check("trades command", bot.handle_update(
     {"message": {"chat": {"id": 123456}, "text": "/trades"}}) == "trades")
 check("status command", bot.handle_update(
     {"message": {"chat": {"id": 123456}, "text": "/status"}}) == "status")
-check("unknown text offers the menu", bot.handle_update(
-    {"message": {"chat": {"id": 123456}, "text": "مرحبا"}}) == "unknown")
+check("unknown command offers the menu", bot.handle_update(
+    {"message": {"chat": {"id": 123456}, "text": "/zzz"}}) == "unknown")
 
 check("details button", bot.handle_update(
     {"callback_query": {"id": "cb1", "data": f"sig:d:{sig.key}",
@@ -582,7 +659,7 @@ check("bot state carries no chat id", "909090" not in json.dumps(bot_payload)
       and "123456" not in json.dumps(bot_payload))
 paper_payload = service.paper_state()
 check("paper payload has the balance", paper_payload["balance"] > 0 and "open_trades" in paper_payload)
-check("version is set", service.VERSION == "2.5")
+check("version is set", service.VERSION == "2.6")
 
 # --------------------------------------------------------------------------- gold strategies
 
@@ -720,15 +797,24 @@ tp1_bar = {"ts": TS0 + 1800, "open": 100.0, "high": 104.7, "low": 99.9, "close":
 ev = stratbooks.advance(book, "SAC", {"XAUUSD": [fill_bar, tp1_bar]})
 check(
     "TP1 banks a third and moves the stop to entry",
-    not ev and trade_x["hit1"] and trade_x["be_armed"] and trade_x["stop_now"] == trade_x["entry"],
+    trade_x["hit1"] and trade_x["be_armed"] and trade_x["stop_now"] == trade_x["entry"],
+)
+check(
+    "TP1 emits a progressive target event",
+    len(ev) == 1 and ev[0]["type"] == "tp1",
+    str([e["type"] for e in ev]),
 )
 tp2_bar = {"ts": TS0 + 2700, "open": 104.5, "high": 105.0, "low": 103.5, "close": 104.8}
 ev = stratbooks.advance(book, "SAC", {"XAUUSD": [fill_bar, tp1_bar, tp2_bar]})
+close_ev = [e for e in ev if e["type"] == "close"]
 check(
-    "TP2 closes the rest at target",
-    len(ev) == 1 and ev[0]["type"] == "close" and ev[0]["trade"]["reason"] == "target",
+    "TP2 emits its update then closes the rest at target",
+    any(e["type"] == "tp2" for e in ev)
+    and len(close_ev) == 1
+    and close_ev[0]["trade"]["reason"] == "target",
+    str([e["type"] for e in ev]),
 )
-closed_x = ev[0]["trade"]
+closed_x = close_ev[0]["trade"]
 r1 = abs(sac_sig["tp1"] - sac_sig["entry"]) / trade_x["risk_price"]
 r2 = abs(sac_sig["tp2"] - sac_sig["entry"]) / trade_x["risk_price"]
 cost_r = 0.0001 * sac_sig["entry"] / trade_x["risk_price"]
@@ -888,6 +974,51 @@ check(
     "strategies command lists the books",
     "الاستراتيجيات" in sent[-1]["text"] and "هرمس ساك" in sent[-1]["text"],
 )
+sent.clear()
+check(
+    "/market opens the market read with pair buttons",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/market"}}) == "market"
+    and sent[-1]["keyboard"] is not None
+    and any(str(b.get("callback_data", "")).startswith("mkt:") for row in sent[-1]["keyboard"] for b in row),
+)
+sent.clear()
+check(
+    "the Arabic /سوق command works too",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/سوق"}}) == "market"
+    and sent[-1]["keyboard"] is not None,
+)
+sent.clear()
+check(
+    "pressing a pair button opens that pair's read",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "mk1",
+                "data": "mkt:XAUUSD",
+                "message": {"message_id": 41, "chat": {"id": 123456}},
+            }
+        }
+    )
+    == "market"
+    and "XAUUSD" in sent[-1]["text"]
+    and sent[-1]["keyboard"] is not None,
+    sent[-1]["text"][:80] if sent else "",
+)
+sent.clear()
+check(
+    "pressing all-pairs opens the overview",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "mk2",
+                "data": "mkt:ALL",
+                "message": {"message_id": 42, "chat": {"id": 123456}},
+            }
+        }
+    )
+    == "market"
+    and "كل الأزواج" in sent[-1]["text"],
+)
 
 for label, text in (
     ("strategy_open", strategy_messages.strategy_open_message("SAC", trade_x)),
@@ -896,6 +1027,200 @@ for label, text in (
 ):
     problems = audit(text)
     check(f"template {label}: every rule holds", not problems, str(problems[:4]))
+strat_open_text = strategy_messages.strategy_open_message("SAC", trade_x)
+check(
+    "strategy open uses the Buy |XAUUSD| Now layout",
+    strat_open_text.split("\n")[0].startswith("✅ Buy |XAUUSD| Now ("),
+    strat_open_text.split("\n")[0],
+)
+check(
+    "strategy open shows Tp1/Tp2/Tp3 and Sl",
+    strat_open_text.split("\n")[1].startswith("✅ Tp1 : ")
+    and strat_open_text.split("\n")[2].startswith("✅ Tp2 : ")
+    and strat_open_text.split("\n")[3].startswith("✅ Tp3 : ")
+    and strat_open_text.split("\n")[4].startswith("👎 Sl : "),
+    strat_open_text,
+)
+strat_close_text = strategy_messages.strategy_close_message("SAC", closed_x, stratbooks.stats(book))
+check(
+    "strategy close header is WIN/LOSS |SYMBOL| reason (price)",
+    strat_close_text.split("\n")[0].startswith(("✅ WIN |XAUUSD| ", "👎 LOSS |XAUUSD| ")),
+    strat_close_text.split("\n")[0],
+)
+tp1_msg = strategy_messages.strategy_tp_message("SAC", trade_x, 1)
+tp2_msg = strategy_messages.strategy_tp_message("SAC", trade_x, 2)
+tp1_plain = tp1_msg.replace(messages.FSI, "").replace(messages.PDI, "")
+tp2_plain = tp2_msg.replace(messages.FSI, "").replace(messages.PDI, "")
+check(
+    "Tp1 update follows the signal layout and says what is left",
+    tp1_msg.split("\n")[0].startswith("✅ Tp1 |XAUUSD| Hit (")
+    and tp1_msg.split("\n")[1].startswith("✅ Entry : ")
+    and "Tp2" in tp1_msg and "Tp3" in tp1_msg and "Sl" in tp1_msg
+    and "تحقق Tp1 — الباقي: Tp2/Tp3 والوقف" in tp1_plain,
+    tp1_msg,
+)
+check(
+    "Tp2 update says only Tp3 and the stop remain",
+    tp2_msg.split("\n")[0].startswith("✅ Tp2 |XAUUSD| Hit (")
+    and "Tp3" in tp2_msg and "تحقق Tp2 — الباقي: Tp3 والوقف" in tp2_plain,
+    tp2_msg,
+)
+check(
+    "Tp1/Tp2 updates follow the message rules",
+    not audit(tp1_msg) and not audit(tp2_msg),
+    str(audit(tp1_msg)[:3] + audit(tp2_msg)[:3]),
+)
+stop_trade = {
+    "id": 77, "symbol": "XAUUSD", "direction": "buy", "entry": 4000.0, "stop": 3990.0,
+    "tp1": 4020.0, "tp2": 4030.0, "tp3": 4040.0, "exit": 3990.0, "pnl": -10.0, "r": -1.0,
+    "balance_after": 990.0, "reason": "stop", "gold_lot": 0.03, "hit1": False, "hit2": False,
+}
+stop_msg = strategy_messages.strategy_close_message("SAC", stop_trade, {"wins": 0, "closed": 1})
+check(
+    "stop-loss close message states the result clearly in Arabic",
+    "انضرب الوقف — ما تحقق ولا هدف" in stop_msg
+    and stop_msg.split("\n")[0].startswith("👎 LOSS |XAUUSD| Sl ("),
+    stop_msg,
+)
+main_stop = messages.close_message(closed_sell[0], paper.stats(book_sell))
+check(
+    "main stop-loss close says the stop was hit with no target",
+    "انضرب الوقف — ما تحقق ولا هدف" in main_stop,
+    main_stop,
+)
+check(
+    "target close records hit_tp1",
+    closed_sell[0].get("hit_tp1") is False and result.get("hit_tp1") is True,
+    str((closed_sell[0].get("hit_tp1"), result.get("hit_tp1"))),
+)
+_check_hits = {k: closed_sell[0].get(k) for k in ("hit_tp1", "hit_tp2", "hit_tp3", "max_fav")}
+check("closed trades record hit_tp1/2/3 and max_fav", "hit_tp1" in _check_hits and "max_fav" in _check_hits)
+
+# a strategy trade that reaches Tp1 then later stops still counts as a hit
+book_hit = stratbooks.fresh("SMC")
+sig_hit = dict(smc_sig, t=TS0)
+ev = stratbooks.create_signal(book_hit, "SMC", sig_hit, "XAUUSD")
+trade_hit = ev["trade"]
+tp1_level = float(trade_hit["tp1"])
+stop_level = float(trade_hit["stop"])
+bar_tp = {"ts": TS0 + 900, "open": trade_hit["entry"], "high": tp1_level + 0.5,
+          "low": trade_hit["entry"] - 0.5, "close": tp1_level}
+ev1 = stratbooks.advance(book_hit, "SMC", {"XAUUSD": [bar_tp]})
+bar_stop = {"ts": TS0 + 1800, "open": tp1_level, "high": tp1_level,
+            "low": stop_level - 1, "close": stop_level - 0.5}
+ev2 = stratbooks.advance(book_hit, "SMC", {"XAUUSD": [bar_tp, bar_stop]})
+close_hit = [e for e in ev2 if e["type"] == "close"]
+check(
+    "trade that hit Tp1 then stopped records hit_tp1 and is not a loss",
+    bool(close_hit)
+    and trade_hit.get("hit_tp1") is True
+    and (trade_hit.get("hit_tp2") is False)
+    and (trade_hit.get("max_fav") or 0) >= tp1_level,
+    str((trade_hit.get("hit_tp1"), trade_hit.get("max_fav"))),
+)
+hit_close_msg = strategy_messages.strategy_close_message("SMC", close_hit[0]["trade"], stratbooks.stats(book_hit))
+hit_plain = hit_close_msg.replace(messages.FSI, "").replace(messages.PDI, "")
+check(
+    "hit-then-stop close message says Tp1 was hit then stopped",
+    hit_close_msg.split("\n")[0].startswith("✅ WIN |XAUUSD| ")
+    and "تحقق Tp1" in hit_plain and "ثم ضرب الوقف" in hit_plain,
+    hit_plain,
+)
+# same bar touching Tp1 and the stop counts Tp1 as hit
+book_same = stratbooks.fresh("SMC")
+ev_s = stratbooks.create_signal(book_same, "SMC", dict(smc_sig, t=TS0 + 10), "XAUUSD")
+trade_same = ev_s["trade"]
+same_bar = {"ts": TS0 + 20 + 900, "open": trade_same["entry"],
+            "high": float(trade_same["tp1"]) + 1, "low": float(trade_same["stop"]) - 1,
+            "close": float(trade_same["stop"]) - 0.5}
+stratbooks.advance(book_same, "SMC", {"XAUUSD": [same_bar]})
+check(
+    "same-bar target and stop still records the target hit",
+    trade_same.get("hit_tp1") is True and trade_same.get("status") == "closed",
+    str((trade_same.get("hit_tp1"), trade_same.get("status"))),
+)
+# no target before stop
+book_nohit = stratbooks.fresh("SMC")
+ev_n = stratbooks.create_signal(book_nohit, "SMC", dict(smc_sig, t=TS0 + 20), "XAUUSD")
+trade_no = ev_n["trade"]
+stop_only = {"ts": TS0 + 30 + 900, "open": trade_no["entry"], "high": trade_no["entry"] + 0.1,
+             "low": float(trade_no["stop"]) - 1, "close": float(trade_no["stop"]) - 0.5}
+ev_no = stratbooks.advance(book_nohit, "SMC", {"XAUUSD": [stop_only]})
+no_msg = strategy_messages.strategy_close_message("SMC", trade_no, stratbooks.stats(book_nohit))
+check(
+    "stop before any target is recorded as a loss with no target",
+    trade_no.get("hit_tp1") is False
+    and "انضرب الوقف — ما تحقق ولا هدف" in no_msg
+    and no_msg.split("\n")[0].startswith("👎 LOSS |XAUUSD| Sl ("),
+    no_msg,
+)
+
+# --- market read (/market, /سوق) with per-pair buttons
+
+read_data = {
+    "at": "2026-12-19T08:00:00+00:00",
+    "provider": "oanda",
+    "pairs": {
+        "XAUUSD": market.read_pair(
+            "XAUUSD",
+            {
+                "4h": trend_series(1.2, 80, 3600.0),
+                "1h": trend_series(0.6, 120, 3640.0),
+                "15m": trend_series(-0.2, 120, 3650.0),
+            },
+        )
+    },
+}
+pair_read = messages.market_read_message(read_data, "XAUUSD")
+pair_plain = pair_read.replace(messages.FSI, "").replace(messages.PDI, "")
+check(
+    "pair market read has price, 4h/1h/15m trends, EMA200, S/R and scenario",
+    all(t in pair_read for t in ("السعر :", "الاتجاه :", "EMA200", "الدعم :", "المقاومة :", "السيناريو :"))
+    and "4س" in pair_plain and "1س" in pair_plain and "15د" in pair_plain
+    and "%" in pair_plain,
+    pair_read,
+)
+check(
+    "pair market read carries the disclaimer and source",
+    "توافق الشموع؛ ليس احتمال ربح" in pair_read
+    and "ورقي فقط؛ النتائج غير مضمونة" in pair_read
+    and "oanda" in pair_read,
+    pair_read,
+)
+check(
+    "pair market read passes the message rules",
+    not audit(pair_read),
+    str(audit(pair_read)[:4]),
+)
+check(
+    "scenario balance is computed and sums to 100",
+    read_data["pairs"]["XAUUSD"]["bullish_pct"] + read_data["pairs"]["XAUUSD"]["bearish_pct"] == 100
+    and 5 <= read_data["pairs"]["XAUUSD"]["bullish_pct"] <= 95,
+    str(read_data["pairs"]["XAUUSD"]["bullish_pct"]),
+)
+check(
+    "support and resistance come from the candles",
+    read_data["pairs"]["XAUUSD"]["support"] < read_data["pairs"]["XAUUSD"]["price"]
+    and read_data["pairs"]["XAUUSD"]["resistance"] > read_data["pairs"]["XAUUSD"]["price"],
+)
+all_read = messages.market_read_message(
+    {"at": "2026-12-19T08:00:00+00:00", "provider": "oanda", "pairs": {"XAUUSD": read_data["pairs"]["XAUUSD"], "US100": read_data["pairs"]["XAUUSD"]}},
+    None,
+)
+check(
+    "all-pairs read lists pairs and passes the rules",
+    "XAUUSD" in all_read and "US100" in all_read and not audit(all_read),
+    str(audit(all_read)[:4]),
+)
+mk = messages.market_keyboard()
+mk_buttons = [b for row in mk for b in row]
+check(
+    "market keyboard has every pair and all-pairs button",
+    {b["callback_data"] for b in mk_buttons}
+    == {"mkt:XAUUSD", "mkt:BTCUSD", "mkt:USDJPY", "mkt:GBPUSD", "mkt:US100", "mkt:ALL"}
+    and all(len(b["text"]) <= 18 for b in mk_buttons),
+    str(mk_buttons),
+)
 
 
 
@@ -1029,6 +1354,325 @@ check(
 )
 check("the failed admin command changed nothing", users.status("555002") == "pending")
 
+# --- admin broadcast (plain message and /say) + count
+
+sent.clear()
+res = bot.handle_update({"message": {"chat": {"id": 123456}, "text": "تنبيه مهم"}})
+check(
+    "a plain admin message broadcasts to approved users",
+    res == "broadcast"
+    and any(m["chat_id"] == "555001" and m["text"] == "تنبيه مهم" for m in sent)
+    and all(m["chat_id"] not in ("555002", "555003") for m in sent),
+    str([(m["chat_id"], m["text"]) for m in sent]),
+)
+check(
+    "broadcast confirms the recipient count to the admin",
+    sent[-1]["chat_id"] == "123456" and messages.code(1) in sent[-1]["text"],
+    sent[-1]["text"],
+)
+check(
+    "the broadcast confirmation follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+sent.clear()
+res = bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/say اختبار البث"}})
+check(
+    "/say broadcasts the given text to approved users",
+    res == "broadcast"
+    and any(m["chat_id"] == "555001" and m["text"] == "اختبار البث" for m in sent)
+    and sent[-1]["chat_id"] == "123456",
+    str([(m["chat_id"], m["text"]) for m in sent]),
+)
+check(
+    "/say without text asks for it",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/say"}}) == "broadcast_usage",
+)
+check(
+    "broadcast escapes HTML from the admin text",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "a < b"}}) == "broadcast"
+    and any(m["chat_id"] == "555001" and m["text"] == "a &lt; b" for m in sent),
+)
+
+# --- maintenance mode
+
+check("maintenance starts off", bot.maintenance_on() is False)
+check(
+    "/maintenance on switches maintenance on",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/maintenance on"}})
+    == "maintenance_on"
+    and bot.maintenance_on() is True,
+)
+sent.clear()
+check(
+    "an approved user messaging during maintenance gets the notice",
+    bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/balance"}})
+    == "maintenance",
+)
+check(
+    "maintenance notice text is the owner's wording",
+    sent and sent[-1]["text"] == bot.MAINTENANCE_TEXT and "الصيانة" in sent[-1]["text"],
+    str(sent[-1] if sent else None),
+)
+sent.clear()
+ok_m, detail_m = telegram.send_all("إشارة")
+check(
+    "alerts are blocked during maintenance",
+    ok_m is False and detail_m == "maintenance" and not sent,
+    f"{ok_m} {detail_m} {len(sent)}",
+)
+maint_scan = runner.scan_once(send=True)
+check(
+    "scan is skipped during maintenance",
+    maint_scan.get("skipped") == "maintenance"
+    and maint_scan["new_signals"] == 0
+    and maint_scan["signals"] == [],
+    str(maint_scan.get("skipped")),
+)
+maint_strat = strategy_runner.run_once(send=True)
+check(
+    "strategy scan is skipped during maintenance",
+    maint_strat.get("skipped") == "maintenance" and maint_strat["books"] == {},
+    str(maint_strat.get("skipped")),
+)
+sent.clear()
+check(
+    "new /start during maintenance gets the notice",
+    bot.handle_update({"message": {"chat": {"id": 555002, "type": "private"}, "text": "/start"}})
+    == "maintenance"
+    and sent[-1]["text"] == bot.MAINTENANCE_TEXT,
+)
+answers.clear()
+check(
+    "a button press during maintenance is answered with the notice",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "cbm",
+                "data": "menu:balance",
+                "message": {"message_id": 21, "chat": {"id": 555001}},
+            }
+        }
+    )
+    == "maintenance",
+)
+check("the maintenance notice reached the callback answer", "الصيانة" in (answers[-1] if answers else ""))
+health_m = json.loads(service.health().body)
+check("health reports maintenance on", health_m.get("maintenance") is True)
+check(
+    "/maint off switches maintenance off",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/maint off"}})
+    == "maintenance_off"
+    and bot.maintenance_on() is False,
+)
+check(
+    "unknown maintenance argument shows usage",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/maintenance maybe"}})
+    == "maintenance_usage",
+)
+
+# --- required channel (subscription gate), off by default
+
+check("required channel starts off", bot.required_channel() is None)
+check(
+    "/require_channel sets the channel",
+    bot.handle_update(
+        {"message": {"chat": {"id": 123456}, "text": "/require_channel @my_channel"}}
+    )
+    == "channel_on"
+    and bot.required_channel() == "@my_channel",
+)
+sent.clear()
+member_status["555001"] = False
+res = bot.handle_update(
+    {"message": {"chat": {"id": 555001, "type": "private"}, "text": "/start"}}
+)
+check(
+    "an unsubscribed approved user is asked to join the channel",
+    res == "subscribe_required"
+    and "@my_channel" in sent[-1]["text"]
+    and "الاشتراك" in sent[-1]["text"],
+    sent[-1]["text"],
+)
+check(
+    "the subscription message follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+sent.clear()
+ok_c, detail_c = telegram.send_all("إشارة")
+targets_c = [m["chat_id"] for m in sent]
+check(
+    "alerts skip users who did not join the channel",
+    targets_c == ["123456"],
+    str(targets_c),
+)
+check(
+    "an unsubscribed user's command is answered with the subscribe prompt",
+    bot.handle_update(
+        {"message": {"chat": {"id": 555001, "type": "private"}, "text": "/balance"}}
+    )
+    == "subscribe_required",
+)
+check("the user record notes the failed subscription check", (users.get("555001") or {}).get("subscribed") is False)
+member_status["555001"] = True
+sent.clear()
+check(
+    "a subscribed approved user gets the menu",
+    bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/start"}})
+    == "menu",
+)
+check("the user record notes the subscription", (users.get("555001") or {}).get("subscribed") is True)
+sent.clear()
+ok_c2, detail_c2 = telegram.send_all("إشارة")
+check(
+    "alerts reach the subscribed user again",
+    "555001" in [m["chat_id"] for m in sent] and "123456" in [m["chat_id"] for m in sent],
+    str([m["chat_id"] for m in sent]),
+)
+check(
+    "/require_channel off disables the gate",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/require_channel off"}})
+    == "channel_off"
+    and bot.required_channel() is None,
+)
+kv_now = store.kv()
+kv_now.pop("required_channel", None)
+store._write_json(store._kv_file(), kv_now)
+os.environ["CHANNEL_ID"] = "@env_channel"
+check(
+    "CHANNEL_ID from the environment is used when the state has no setting",
+    bot.required_channel() == "@env_channel",
+)
+os.environ.pop("CHANNEL_ID", None)
+check("channel gate is off again after cleanup", bot.required_channel() is None)
+check(
+    "health reports the channel state",
+    "required_channel" in json.loads(service.health().body),
+)
+
+# --- admin-only inline keyboards and simulated accounts
+
+sent.clear()
+res = bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/users"}})
+check(
+    "/users carries admin-only approve/block buttons",
+    res == "admin_users"
+    and sent[-1]["keyboard"] is not None
+    and any(
+        str(button.get("callback_data", "")).startswith("adm:approve:")
+        for row in sent[-1]["keyboard"] for button in row
+    ),
+    str(sent[-1].get("keyboard")),
+)
+sent.clear()
+check(
+    "a non-admin cannot run /users or see its keyboard",
+    bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/users"}})
+    == "unknown"
+    and not any(
+        str(b.get("callback_data", "")).startswith("adm:")
+        for m in sent for row in (m.get("keyboard") or []) for b in row
+    ),
+    str(sent),
+)
+sent.clear()
+res = bot.handle_update(
+    {
+        "callback_query": {
+            "id": "adm1",
+            "data": "adm:block:555002",
+            "message": {"message_id": 31, "chat": {"id": 555001}},
+        }
+    }
+)
+check(
+    "a non-admin pressing an admin callback is refused",
+    res == "admin_only" and users.status("555002") == "pending",
+    f"{res} {users.status('555002')}",
+)
+answers.clear()
+check(
+    "an admin callback approves a user",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "adm2",
+                "data": "adm:approve:555002",
+                "message": {"message_id": 32, "chat": {"id": 123456}},
+            }
+        }
+    )
+    == "admin_approved"
+    and users.status("555002") == "approved",
+)
+check("the admin callback is acknowledged", answers[-1] == "تم")
+users.set_status("555002", "pending")
+sent.clear()
+_tr_res = bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/trades"}})
+check(
+    "/trades adds admin-only close buttons only for the admin",
+    _tr_res == "trades"
+    and sent[-1]["keyboard"] is not None
+    and any(row for row in sent[-1]["keyboard"]),
+)
+sent.clear()
+bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/trades"}})
+check(
+    "a non-admin /trades carries no admin keyboard",
+    sent and sent[-1]["keyboard"] is None,
+    str(sent[-1].get("keyboard") if sent else None),
+)
+sent.clear()
+ok_k, detail_k = telegram.send_all(
+    "إشارة", keyboard=messages.signal_keyboard("k1"), admin_keyboard=messages.admin_signal_keyboard("k1")
+)
+admin_msg = next(m for m in sent if m["chat_id"] == "123456")
+user_msg = next(m for m in sent if m["chat_id"] == "555001")
+check(
+    "the admin-only signal row reaches the admin and not the user",
+    any(
+        str(b.get("callback_data", "")).startswith("adm:close:")
+        for row in admin_msg["keyboard"] for b in row
+    )
+    and not any(
+        str(b.get("callback_data", "")).startswith("adm:")
+        for row in (user_msg["keyboard"] or []) for b in row
+    ),
+    f"{admin_msg['keyboard']} | {user_msg['keyboard']}",
+)
+sent.clear()
+res = bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/sim trader1"}})
+check("/sim creates a pending simulated account", res == "sim" and (users.get("sim:trader1") or {}).get("sim") is True)
+check(
+    "the simulated account stays pending and is not an alert recipient",
+    users.status("sim:trader1") == "pending" and "sim:trader1" not in users.approved_ids(),
+)
+sim_texts = [m["text"] for m in sent if m["chat_id"] == "123456"]
+sim_plain = [t.replace(messages.FSI, "").replace(messages.PDI, "") for t in sim_texts]
+check(
+    "/sim sends the intro then the full scenario to the admin in order",
+    len(sim_texts) == 7
+    and "محاكاة" in sim_texts[0]
+    and sim_texts[1].startswith("✅ Sell |XAUUSD| Now (")
+    and "تحقق Tp1 — الباقي: Tp2/Tp3 والوقف" in sim_plain[2]
+    and "تحقق Tp2 — الباقي: Tp3 والوقف" in sim_plain[3]
+    and sim_texts[4].startswith("✅ WIN |XAUUSD| Tp ")
+    and sim_texts[5].startswith("✅ Buy |XAUUSD| Now (")
+    and sim_texts[6].startswith("👎 LOSS |XAUUSD| Sl (")
+    and "انضرب الوقف — ما تحقق ولا هدف" in sim_plain[6],
+    str([t.split("\n")[0] for t in sim_texts]),
+)
+check(
+    "every simulated message follows the message rules",
+    all(not audit(t) for t in sim_texts[1:]),
+    str([audit(t)[:2] for t in sim_texts[1:] if audit(t)]),
+)
+check(
+    "the simulated user shows in /users as a trial account",
+    any(r.get("sim") and r.get("id") == "sim:trader1" for r in users.listing()),
+)
+
 snap_now = service.state_snapshot()
 check("state snapshot carries the users", "users" in snap_now and "555001" in snap_now["users"])
 
@@ -1038,46 +1682,34 @@ check(
     health_after["users"]["approved"] >= 2 and health_after["users"]["pending"] >= 1,
     str(health_after.get("users")),
 )
-check("admin route listed", "/admin" in routes)
+check("/admin is not a route", "/admin" not in routes)
 
-# --- the admin web page
+# --- no admin web page: Telegram commands only
 
-os.environ["ADMIN_TOKEN"] = "admin-test-token-123"
 from fastapi.testclient import TestClient  # noqa: E402
 
 client = TestClient(service.app)
+os.environ["ADMIN_TOKEN"] = "admin-test-token-123"
 resp = client.get("/admin")
-check("admin page without token is 403", resp.status_code == 403, str(resp.status_code))
-resp = client.get("/admin", params={"token": "wrong"})
-check("admin page with a wrong token is 403", resp.status_code == 403)
+check("GET /admin is gone (404)", resp.status_code == 404, str(resp.status_code))
 resp = client.get("/admin", params={"token": "admin-test-token-123"})
-check("admin page with the token loads", resp.status_code == 200)
-check(
-    "admin page lists the users in Arabic",
-    "555001" in resp.text and "555002" in resp.text and 'dir="rtl"' in resp.text,
-    resp.text[:200],
-)
-check("admin page has approve/block forms", 'value="approve"' in resp.text and 'value="block"' in resp.text)
-resp = client.post("/admin", data={"id": "555002", "action": "approve"})
-check("admin POST without token is 403", resp.status_code == 403)
+check("GET /admin with a token is still 404", resp.status_code == 404, str(resp.status_code))
 resp = client.post(
     "/admin", data={"token": "admin-test-token-123", "id": "555002", "action": "approve"}
 )
-check("admin POST approve works", resp.status_code == 200 and users.status("555002") == "approved")
-resp = client.post(
-    "/admin", data={"token": "admin-test-token-123", "id": "555002", "action": "block"}
+check("POST /admin is gone (404)", resp.status_code == 404, str(resp.status_code))
+check("POST /admin changed nothing", users.status("555002") == "pending")
+root_payload = json.loads(client.get("/").text)
+check("root endpoint list has no /admin", "/admin" not in root_payload["endpoints"])
+health_no_admin = json.loads(service.health().body)
+check("health exposes no admin web token", "admin_token_present" not in health_no_admin)
+check(
+    "no admin web routes remain",
+    not any("/admin" in path for path in routes),
+    str(sorted(routes)),
 )
-check("admin POST block works", users.status("555002") == "blocked")
-resp = client.post(
-    "/admin", data={"token": "admin-test-token-123", "id": "555002", "action": "unblock"}
-)
-check("admin POST unblock works", users.status("555002") == "approved")
-resp = client.post(
-    "/admin", data={"token": "admin-test-token-123", "id": "123456", "action": "block"}
-)
-check("admin page refuses to block the admin", users.status("123456") == "admin")
+resp = client.post("/scan")
+check("/scan still works without a web token", resp.status_code == 200, str(resp.status_code))
 os.environ.pop("ADMIN_TOKEN", None)
-resp = client.get("/admin", params={"token": "admin-test-token-123"})
-check("admin page is 403 when ADMIN_TOKEN is unset", resp.status_code == 403)
 
 print(f"\n{PASSED} checks passed")
