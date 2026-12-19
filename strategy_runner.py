@@ -19,11 +19,11 @@ import os
 import threading
 import time
 
-import messages
 import providers
 import strategies
 import store
 import stratbooks
+import strategy_messages
 import telegram
 
 INTERVAL_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
@@ -208,8 +208,8 @@ def run_once(send: bool = True) -> dict:
                 if ev["type"] == "open":
                     opened += 1
                     if send:
-                        ok, detail = telegram.send(
-                            messages.strategy_open_message(book_id, trade)
+                        ok, detail = telegram.send_all(
+                            strategy_messages.strategy_open_message(book_id, trade)
                         )
                     else:
                         ok, detail = False, "not_sent_dry_run"
@@ -218,8 +218,8 @@ def run_once(send: bool = True) -> dict:
                     closed += 1
                     summary = stratbooks.stats(book)
                     if send:
-                        ok, detail = telegram.send(
-                            messages.strategy_close_message(book_id, trade, summary)
+                        ok, detail = telegram.send_all(
+                            strategy_messages.strategy_close_message(book_id, trade, summary)
                         )
                     else:
                         ok, detail = False, "not_sent_dry_run"

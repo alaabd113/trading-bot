@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import urllib.parse
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from html import escape
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 
 import bot
 import messages
@@ -39,8 +41,9 @@ import store
 import stratbooks
 import strategy_runner
 import telegram
+import users
 
-VERSION = "2.4"
+VERSION = "2.5"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
@@ -106,7 +109,7 @@ async def _market_loop() -> None:
             _loop_state["last_market_error"] = None
             if telegram.configured():
                 await asyncio.to_thread(
-                    telegram.send, messages.market_digest(rows), messages.menu_keyboard()
+                    telegram.send_all, messages.market_digest(rows), messages.menu_keyboard()
                 )
         except Exception as exc:  # noqa: BLE001
             _loop_state["last_market_error"] = f"{type(exc).__name__}: {exc}"
@@ -207,8 +210,19 @@ def root() -> dict:
             "/market",
             "/preview",
             "/selftest",
+            "/admin",
         ],
     }
+
+
+def _users_overview() -> dict:
+    records = users.listing()
+    out = {"total": len(records), "approved": 0, "pending": 0, "blocked": 0}
+    for rec in records:
+        st = "approved" if str(rec.get("id")) == users.admin_id() else str(rec.get("status") or "pending")
+        if st in out:
+            out[st] += 1
+    return out
 
 
 def _strategy_overview() -> dict:
@@ -260,6 +274,8 @@ def health() -> JSONResponse:
             "state_seed_present": bool(
                 (os.environ.get("PAPER_STATE_GZ") or os.environ.get("PAPER_STATE_JSON") or "").strip()
             ),
+            "admin_token_present": bool(os.environ.get("ADMIN_TOKEN", "").strip()),
+            "users": _users_overview(),
             "strategies": _strategy_overview(),
         }
     )
@@ -391,7 +407,9 @@ async def selftest() -> JSONResponse:
     ]
     results: list[dict] = []
     for screen, text, keyboard in screens:
-        ok, detail = await asyncio.to_thread(telegram.send, text, keyboard)
+        ok, detail = await asyncio.to_thread(
+            telegram.send, text, keyboard, telegram.owner_chat()
+        )
         results.append(
             {"screen": screen, "sent": bool(ok), "detail": detail, "chars": len(text)}
         )
@@ -405,3 +423,150 @@ async def selftest() -> JSONResponse:
     if not body["ok"]:
         body["error"] = next(item["detail"] for item in results if not item["sent"])
     return JSONResponse(body)
+
+
+# --------------------------------------------------------------------------- admin page
+
+
+def _admin_token_ok(token: str | None) -> bool:
+    expected = os.environ.get("ADMIN_TOKEN", "").strip()
+    return bool(expected) and (token or "").strip() == expected
+
+
+def _admin_html(token: str, message: str | None = None) -> str:
+    admin = users.admin_id()
+    records = sorted(
+        users.listing(),
+        key=lambda r: (
+            0 if r.get("status") == "pending" else 1,
+            str(r.get("first_seen") or ""),
+        ),
+    )
+    labels = {"approved": "معتمد", "pending": "منتظر", "blocked": "موقوف"}
+    rows: list[str] = []
+    for rec in records:
+        cid = str(rec.get("id") or "")
+        is_admin = cid == admin
+        st = "approved" if is_admin else str(rec.get("status") or "pending")
+        uname = escape("@" + str(rec.get("username") or "")) if rec.get("username") else ""
+        name = escape(str(rec.get("name") or "-"))
+        seen = escape(str(rec.get("first_seen") or "-"))
+        if is_admin:
+            buttons = '<span class="adm">أدمن</span>'
+        else:
+            forms = []
+            if st != "approved":
+                forms.append(_admin_form(token, cid, "approve", "تفعيل", "ok"))
+            if st != "blocked":
+                forms.append(_admin_form(token, cid, "block", "إيقاف", "no"))
+            elif st == "blocked":
+                forms.append(_admin_form(token, cid, "unblock", "رفع الإيقاف", "ok"))
+            buttons = " ".join(forms)
+        rows.append(
+            f"<tr><td><code>{escape(cid)}</code></td><td>{uname}</td>"
+            f"<td>{name}</td><td class=\"{st}\">{labels.get(st, st)}</td>"
+            f"<td>{seen}</td><td>{buttons}</td></tr>"
+        )
+    body_rows = "\n".join(rows) or (
+        '<tr><td colspan="6">لا يوجد مستخدمون بعد</td></tr>'
+    )
+    note = f'<p class="msg">{escape(message)}</p>' if message else ""
+    return f"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>إدارة مستخدمي البوت</title>
+<style>
+body {{ font-family: system-ui, Tahoma, sans-serif; background: #f5f6f8; color: #1c2430; margin: 0; padding: 24px; }}
+h1 {{ font-size: 22px; margin: 0 0 6px; }}
+p.sub {{ color: #5b6675; margin: 0 0 18px; }}
+table {{ width: 100%; border-collapse: collapse; background: #fff; border-radius: 10px; overflow: hidden; }}
+th, td {{ padding: 10px 12px; border-bottom: 1px solid #e6e9ee; text-align: right; font-size: 14px; }}
+th {{ background: #eef1f5; }}
+code {{ direction: ltr; unicode-bidi: embed; }}
+.approved {{ color: #0a7d3b; }}
+.pending {{ color: #a36100; }}
+.blocked {{ color: #b02525; }}
+.adm {{ font-weight: 700; }}
+form {{ display: inline; }}
+button {{ border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; }}
+button.ok {{ background: #178a4b; color: #fff; }}
+button.no {{ background: #c0392b; color: #fff; }}
+.msg {{ background: #e7f5ec; border: 1px solid #b9e0c6; padding: 8px 12px; border-radius: 8px; }}
+</style>
+</head>
+<body>
+<h1>إدارة مستخدمي البوت</h1>
+<p class="sub">من يرسل /start يُسجَّل منتظراً. التفعيل يفتح له البوت والإشارات، والإيقاف يمنعه.</p>
+{note}
+<table>
+<thead><tr><th>المعرّف</th><th>المستخدم</th><th>الاسم</th><th>الحالة</th><th>أول ظهور</th><th>إجراء</th></tr></thead>
+<tbody>
+{body_rows}
+</tbody>
+</table>
+</body>
+</html>"""
+
+
+def _admin_form(token: str, cid: str, action: str, label: str, css: str) -> str:
+    return (
+        f'<form method="post" action="/admin">'
+        f'<input type="hidden" name="token" value="{escape(token)}">'
+        f'<input type="hidden" name="id" value="{escape(cid)}">'
+        f'<input type="hidden" name="action" value="{escape(action)}">'
+        f'<button class="{css}" type="submit">{escape(label)}</button></form>'
+    )
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_page(
+    token: str | None = None, x_admin_token: str | None = Header(default=None)
+) -> HTMLResponse:
+    tok = token or x_admin_token or ""
+    if not _admin_token_ok(tok):
+        return HTMLResponse(
+            "<!doctype html><html lang=\"ar\" dir=\"rtl\"><meta charset=\"utf-8\">"
+            "<h1>403</h1><p>رمز الأدمن غير صحيح أو غير مضبوط.</p></html>",
+            status_code=403,
+        )
+    return HTMLResponse(_admin_html(tok))
+
+
+@app.post("/admin", response_class=HTMLResponse)
+async def admin_action(
+    request: Request,
+    token: str | None = None,
+    x_admin_token: str | None = Header(default=None),
+) -> HTMLResponse:
+    raw = await request.body()
+    form = {
+        key: values[-1]
+        for key, values in urllib.parse.parse_qs(
+            raw.decode("utf-8", "replace"), keep_blank_values=True
+        ).items()
+    }
+    tok = form.get("token") or token or x_admin_token or ""
+    if not _admin_token_ok(tok):
+        return HTMLResponse(
+            "<!doctype html><html lang=\"ar\" dir=\"rtl\"><meta charset=\"utf-8\">"
+            "<h1>403</h1><p>رمز الأدمن غير صحيح أو غير مضبوط.</p></html>",
+            status_code=403,
+        )
+    cid = str(form.get("id") or "").strip()
+    action = str(form.get("action") or "").strip()
+    message = "إجراء غير معروف"
+    if action == "approve":
+        rec = users.set_status(cid, "approved")
+        message = f"تم تفعيل {cid}" if rec else "المستخدم غير موجود"
+    elif action == "block":
+        if users.is_admin(cid):
+            message = "الأدمن ما بينوقف"
+        else:
+            rec = users.set_status(cid, "blocked")
+            message = f"تم إيقاف {cid}" if rec else "المستخدم غير موجود"
+    elif action == "unblock":
+        rec = users.unblock(cid)
+        message = f"تم رفع الإيقاف عن {cid}" if rec else "المستخدم غير موجود"
+    return HTMLResponse(_admin_html(tok, message))
