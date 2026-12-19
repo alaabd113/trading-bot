@@ -33,7 +33,7 @@ services:
         sync: false          # set in the dashboard, never in the repo
       - key: TELEGRAM_CHAT_ID
         sync: false
+      - key: CHANNEL_ID
+        sync: false          # optional: required channel (@channel or id), off when empty
       - key: TWELVEDATA_API_KEY
         sync: false          # optional: only to switch provider
-      - key: ADMIN_TOKEN
-        sync: false          # protects /admin (403 without it) and POST /scan
