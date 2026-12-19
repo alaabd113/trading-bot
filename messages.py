@@ -568,7 +568,7 @@ def details_message(sig: dict, trade: dict | None) -> str:
         f"المخاطرة: {price(sig.get('risk') or (sig['entry'] - sig['stop']), symbol)}",
         f"الفجوة: {gap}",
         f"{code('ATR')}: {price(sig.get('atr') or 0.0, symbol)}",
-        f"الفجوة/التعبئة: {code(when(sig.get('gap_time')))} ← {code(when(sig.get('fill_time')))} •",
+        f"الفجوة/التعبئة: {code(when(sig.get('gap_time')))} ← {code(when(sig.get('fill_time')))}",
     ]
     if trade:
         lot = format(float(trade["gold_lot"]), ".3f")
