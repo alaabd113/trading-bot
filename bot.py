@@ -17,7 +17,9 @@ import re
 from html import escape
 
 import messages
+import monitor
 import paper
+import portfolio
 import runner
 import store
 import stratbooks
@@ -40,9 +42,44 @@ COMMANDS = {
     "/trades": "trades",
     "/strategies": "strategies",
     "/status": "status",
+    "/performance": "performance",
+    "/perf": "performance",
+    "/wallet": "wallet",
+    "/محفظتي": "wallet",
+    "/signals": "signals",
+    "/صفقاتي": "signals",
+    "/membership": "membership",
+    "/اشتراكي": "membership",
+    "/sessions": "sessions",
+    "/جلسة": "sessions",
+}
+
+MEMBER_COMMANDS = {
+    "/start": "menu",
+    "/menu": "menu",
+    "/help": "menu",
+    "/market": "market",
+    "/سوق": "market",
+    "/wallet": "wallet",
+    "/محفظتي": "wallet",
+    "/signals": "signals",
+    "/صفقاتي": "signals",
+    "/membership": "membership",
+    "/اشتراكي": "membership",
+    "/sessions": "sessions",
+    "/جلسة": "sessions",
+}
+
+MEMBER_STATES = {
+    "admin": "أدمن",
+    "approved": "فعّال",
+    "expired": "منتهي",
+    "pending": "بانتظار الموافقة",
 }
 
 ADMIN_COMMANDS = (
+    "/grant",
+    "/health",
     "/users",
     "/approve",
     "/block",
@@ -66,6 +103,8 @@ def maintenance_on() -> bool:
 
 def set_maintenance(on: bool) -> None:
     store.kv_set("maintenance", bool(on))
+    if not on:
+        store.kv_set("maintenance_off_at", store.now_iso())
 
 
 def required_channel() -> str | None:
@@ -166,14 +205,25 @@ def _log_entry(key: str) -> dict | None:
 
 
 def menu_keys(chat_id=None) -> list[list[dict]]:
-    """The owner gets the admin row too; everyone else gets the plain menu."""
+    """The owner gets the admin menu; a subscriber gets the club menu."""
     if users.is_admin(chat_id):
         return messages.admin_menu_keyboard()
-    return messages.menu_keyboard()
+    return messages.members_keyboard()
+
+
+def pending_message(chat_id=None) -> str:
+    return messages.members_welcome(portfolio.START, pending=True, chat_id=chat_id)
 
 
 def action_menu(chat_id=None) -> str:
-    telegram.send(messages.welcome(), keyboard=menu_keys(chat_id), chat_id=chat_id)
+    if users.is_admin(chat_id):
+        telegram.send(messages.welcome(), keyboard=messages.admin_menu_keyboard(), chat_id=chat_id)
+    else:
+        telegram.send(
+            messages.members_welcome(portfolio.balance(chat_id), chat_id=chat_id),
+            keyboard=messages.members_keyboard(),
+            chat_id=chat_id,
+        )
     return "menu"
 
 
@@ -223,6 +273,115 @@ def action_status(chat_id=None) -> str:
     return "status"
 
 
+def action_wallet(chat_id=None) -> str:
+    telegram.send(messages.wallet_message(portfolio.stats(chat_id)), chat_id=chat_id)
+    return "wallet"
+
+
+def action_membership(chat_id=None) -> str:
+    rec = users.get(chat_id) or {}
+    word = MEMBER_STATES.get(users.status(chat_id), "—")
+    telegram.send(
+        messages.membership_message(chat_id, word, users.until_of(rec)), chat_id=chat_id
+    )
+    return "membership"
+
+
+def action_sessions(chat_id=None) -> str:
+    telegram.send(messages.sessions_message(monitor.session_info()), chat_id=chat_id)
+    return "sessions"
+
+
+def action_signals(chat_id=None, page: int = 0) -> str:
+    admin = users.is_admin(chat_id)
+    data = portfolio.admin_feed(page) if admin else portfolio.history(chat_id, page)
+    cards = []
+    for item in data["items"]:
+        sig = item["signal"]
+        res = item["result"]
+        if res is not None:
+            cards.append(
+                portfolio.public_card(
+                    sig,
+                    "close",
+                    result=res,
+                    balance_after=None if admin else portfolio.balance(chat_id),
+                    settled_now=False,
+                )
+            )
+        else:
+            cards.append(portfolio.public_card(sig, "open"))
+    telegram.send(
+        messages.signals_list_message(cards, admin=admin),
+        keyboard=messages.signals_keyboard(data["page"], data["has_prev"], data["has_next"])
+        or None,
+        chat_id=chat_id,
+    )
+    return "signals"
+
+
+def performance_books() -> list[dict]:
+    """The main H1 book and every strategy book, shaped for the perf screen."""
+    main = paper.stats(paper.load())
+    out = [
+        {
+            "id": "H1",
+            "name": "H1 FVG",
+            "balance": main["balance"],
+            "closed": main["closed"],
+            "open": main["open"],
+            "wins": main["wins"],
+            "total_r": main["total_r"],
+            "curve": main["curve"][-24:],
+        }
+    ]
+    for bid in stratbooks.BOOK_IDS:
+        st = stratbooks.stats(stratbooks.load(bid))
+        out.append(
+            {
+                "id": bid,
+                "name": stratbooks.BOOKS[bid]["name"],
+                "balance": st["balance"],
+                "closed": st["closed"],
+                "open": st["open"],
+                "wins": st["wins"],
+                "total_r": st["total_r"],
+                "curve": st["curve"][-24:],
+            }
+        )
+    return out
+
+
+def _admin_only(chat_id=None) -> str:
+    telegram.send(
+        messages.block(
+            "🔒 <b>خاص بالأدمن</b>",
+            ["هذه الشاشة للإدارة فقط"],
+            "<i>استخدم أزرارك</i>",
+        ),
+        chat_id=chat_id,
+    )
+    return "admin_only"
+
+
+def action_performance(chat_id=None) -> str:
+    if not users.is_admin(chat_id):
+        return _admin_only(chat_id)
+    telegram.send(messages.performance_message(performance_books()), chat_id=chat_id)
+    return "performance"
+
+
+def action_health(chat_id=None) -> str:
+    if not users.is_admin(chat_id):
+        return _admin_only(chat_id)
+    state = monitor.loop_state()
+    result = monitor.check(state)
+    telegram.send(
+        messages.health_message(result, state, at=store.now_iso()), chat_id=chat_id
+    )
+    return "health"
+
+
 ACTIONS = {
     "menu": action_menu,
     "scan": action_scan,
@@ -231,6 +390,11 @@ ACTIONS = {
     "trades": action_trades,
     "strategies": action_strategies,
     "status": action_status,
+    "performance": action_performance,
+    "wallet": action_wallet,
+    "signals": action_signals,
+    "membership": action_membership,
+    "sessions": action_sessions,
 }
 
 
@@ -253,7 +417,9 @@ def signal_dismiss(key: str, message_id: int | None = None, chat_id=None) -> str
         exit_price = float(prices.get(trade["symbol"]) or trade["entry"])
         paper.close_at_market(book, trade, exit_price)
         paper.save(book)
-        telegram.send(messages.close_message(trade, paper.stats(book)), chat_id=chat_id)
+        portfolio.update_signal(
+            "H1", trade, "close", messages.close_message(trade, paper.stats(book))
+        )
         outcome = "closed"
     else:
         state = store.load()
@@ -287,32 +453,69 @@ def _safe(text) -> str:
     return escape(raw)
 
 
-def _user_line(rec: dict) -> str:
-    name = _safe(rec.get("name") or "-")
-    if str(rec.get("id")) == users.admin_id():
-        name += " (أدمن)"
+STATUS_LABEL = {
+    "pending": "بانتظار الموافقة",
+    "approved": "فعّال",
+    "expired": "منتهي",
+    "blocked": "موقوف",
+    "admin": "أدمن",
+}
+
+
+def _user_lines(rec: dict) -> list[str]:
+    """Two lines per user: who and their id, then the subscription state."""
+    raw_name = " ".join(str(rec.get("name") or "-").split())[:16] or "-"
+    name = _safe(raw_name)
+    cid = str(rec.get("id") or "")
+    tags = []
+    if cid == users.admin_id():
+        tags.append("أدمن")
     elif rec.get("sim"):
-        name += " (تجريبي)"
-    uname = str(rec.get("username") or "").strip()
+        tags.append("تجريبي")
+    uname = str(rec.get("username") or "").strip()[:20]
     handle = f" {messages.iso('@' + uname)}" if uname else ""
-    return f"• {name}{handle} — {messages.code(rec.get('id'))}"
+    suffix = f" ({'، '.join(tags)})" if tags else ""
+    st = "admin" if cid == users.admin_id() else users.effective(rec)
+    until = users.until_of(rec)
+    if st == "approved" and until:
+        status = f"{STATUS_LABEL[st]} حتى {messages.code(messages.stamp(until))}"
+    elif st == "expired" and until:
+        status = f"{STATUS_LABEL[st]} {messages.code(messages.stamp(until))}"
+    else:
+        status = STATUS_LABEL.get(st, "—")
+    return [
+        f"• {name}{handle}{suffix} — {messages.code(cid)}",
+        f"   {status}",
+    ]
 
 
 def users_message() -> str:
     records = sorted(users.listing(), key=lambda r: str(r.get("first_seen") or ""))
-    pending = [r for r in records if r.get("status") == "pending"]
-    approved = [r for r in records if r.get("status") == "approved"]
-    blocked = [r for r in records if r.get("status") == "blocked"]
-    fields = [f"المنتظرون: {messages.code(len(pending))}"]
-    fields += [_user_line(r) for r in pending] or ["• لا أحد"]
-    fields.append(f"المعتمدون: {messages.code(len(approved))}")
-    fields += [_user_line(r) for r in approved] or ["• لا أحد"]
-    fields.append(f"الموقوفون: {messages.code(len(blocked))}")
-    fields += [_user_line(r) for r in blocked] or ["• لا أحد"]
+    groups: dict[str, list[dict]] = {"pending": [], "approved": [], "expired": [], "blocked": []}
+    for rec in records:
+        cid = str(rec.get("id") or "")
+        st = "approved" if cid == users.admin_id() else users.effective(rec)
+        if st not in groups:
+            st = "pending"
+        groups[st].append(rec)
+    fields: list[str] = []
+    for key, title in (
+        ("pending", "المنتظرون"),
+        ("approved", "الفعّالون"),
+        ("expired", "المنتهون"),
+        ("blocked", "الموقوفون"),
+    ):
+        if fields:
+            fields.append("")
+        fields.append(f"{title}: {messages.code(len(groups[key]))}")
+        if not groups[key]:
+            fields.append("• لا أحد")
+        for rec in groups[key]:
+            fields.extend(_user_lines(rec))
     return messages.block(
         "👥 <b>مستخدمو البوت</b>",
         fields,
-        f"<i>للتفعيل أرسل {messages.code('/approve ID')}</i>",
+        f"<i>للتفعيل {messages.code('/approve ID')} أو {messages.code('/grant ID 30')}</i>",
     )
 
 
@@ -420,8 +623,47 @@ def run_sim(label: str, chat_id=None) -> str:
     return "sim"
 
 
-def handle_admin_command(word: str, args: list[str], chat_id=None) -> str:
+def handle_admin_command(word: str, args: list[str], chat_id=None, request_id: int = 0) -> str:
     target = str(args[0]).strip() if args else ""
+    if word == "/health":
+        return action_health(chat_id)
+    if word == "/grant":
+        rec = None
+        days = 0
+        if (
+            len(args) == 2
+            and re.fullmatch(r"[0-9]{1,16}", str(args[0]).strip())
+            and re.fullmatch(r"[0-9]{1,4}", str(args[1]).strip())
+        ):
+            days = int(str(args[1]).strip())
+            if 1 <= days <= users.MAX_GRANT_DAYS:
+                rec = users.grant(str(args[0]).strip(), days, renew=True, request_id=request_id)
+        if rec:
+            until = users.until_of(rec)
+            telegram.send(
+                messages.block(
+                    "✅ <b>تم التفعيل</b>",
+                    [
+                        f"المستخدم: {messages.code(rec['id'])}",
+                        f"ينتهي: {messages.code(messages.stamp(until))} برلين",
+                    ],
+                    f"<i>أضفت {messages.code(days)} يوم</i>",
+                ),
+                chat_id=chat_id,
+            )
+            return "granted"
+        telegram.send(
+            messages.block(
+                "⚠️ <b>ما تم التفعيل</b>",
+                [
+                    f"الاستخدام: {messages.code('/grant ID الأيام')}",
+                    "تأكد أن المستخدم مسجّل وغير محظور",
+                ],
+                f"<i>مثال: {messages.code('/grant 123456789 30')}</i>",
+            ),
+            chat_id=chat_id,
+        )
+        return "invalid_grant"
     if word == "/users":
         telegram.send(
             users_message(),
@@ -518,6 +760,8 @@ def handle_admin_command(word: str, args: list[str], chat_id=None) -> str:
         rec = users.set_status(target, "approved")
         result = "admin_approved" if rec else "admin_not_found"
         note = f"المستخدم: {messages.code(target)}"
+        if rec and users.until_of(rec):
+            note += f"\nينتهي: {messages.code(messages.stamp(users.until_of(rec)))} برلين"
         title = "✅ <b>تم التفعيل</b>" if rec else "⚠️ <b>المستخدم غير موجود</b>"
     elif word == "/block":
         if users.is_admin(target):
@@ -536,7 +780,7 @@ def handle_admin_command(word: str, args: list[str], chat_id=None) -> str:
         title = "✅ <b>تم رفع الإيقاف</b>" if rec else "⚠️ <b>المستخدم غير موجود</b>"
         note = f"المستخدم: {messages.code(target)}"
     telegram.send(
-        messages.block(title, [note], f"<i>{'تم' if rec else 'تحقق من الرقم'}</i>"),
+        messages.block(title, [note], f"<i>{'تم' if rec else 'تحقق من الرقم أو الحظر'}</i>"),
         chat_id=chat_id,
     )
     return result
@@ -546,6 +790,12 @@ def handle_admin_command(word: str, args: list[str], chat_id=None) -> str:
 
 
 def _run_command(word: str, chat_id) -> str:
+    if not users.is_admin(chat_id):
+        action = MEMBER_COMMANDS.get(word)
+        if not action:
+            action_menu(chat_id)
+            return "menu"
+        return ACTIONS[action](chat_id)
     action = COMMANDS.get(word)
     if not action:
         telegram.send(
@@ -575,7 +825,9 @@ def handle_message(message: dict) -> str:
         if not text:
             return "bound_owner" if bound_now else "ignored_no_text"
         if word in ADMIN_COMMANDS:
-            result = handle_admin_command(word, args, chat_id)
+            result = handle_admin_command(
+                word, args, chat_id, int(message.get("message_id") or 0)
+            )
         elif word.startswith("/"):
             result = _run_command(word, chat_id)
         else:
@@ -591,12 +843,32 @@ def handle_message(message: dict) -> str:
     if word == "/start":
         if not _private(chat):
             return "ignored_foreign_chat"
+        first = users.get(chat_id) is None
         rec = users.register(
             chat_id, chat.get("username"), chat.get("first_name"), chat.get("last_name")
         )
-        status = rec.get("status")
+        status = users.status(chat_id)
         if status == "blocked":
             return "blocked_user"
+        if first and users.admin_id():
+            name = _safe(" ".join(str(rec.get("name") or "").split())[:24] or "-")
+            telegram.send(
+                messages.block(
+                    "👤 <b>طلب اشتراك جديد</b>",
+                    [f"الاسم: {name}", f"المعرّف: {messages.code(chat_id)}"],
+                    "<i>فعّله 30 يوم أو احظره من الأزرار</i>",
+                ),
+                keyboard=[
+                    [
+                        {
+                            "text": "✅ تفعيل 30 يوم",
+                            "callback_data": f"adm:approve:{chat_id}"[:64],
+                        },
+                        {"text": "⛔ حظر", "callback_data": f"adm:block:{chat_id}"[:64]},
+                    ]
+                ],
+                chat_id=users.admin_id(),
+            )
         if maintenance_on():
             telegram.send(MAINTENANCE_TEXT, chat_id=chat_id)
             return "maintenance"
@@ -604,9 +876,12 @@ def handle_message(message: dict) -> str:
         if channel and not _subscribed(chat_id, channel):
             telegram.send(subscription_message(channel), chat_id=chat_id)
             return "subscribe_required"
+        if status == "expired":
+            telegram.send(messages.expired_message(users.until_of(rec)), chat_id=chat_id)
+            return "expired"
         if status == "approved":
             return ACTIONS["menu"](chat_id)
-        telegram.send(PENDING_TEXT, chat_id=chat_id)
+        telegram.send(pending_message(chat_id), chat_id=chat_id)
         return "pending_request"
 
     status = users.status(chat_id)
@@ -623,8 +898,11 @@ def handle_message(message: dict) -> str:
         return "subscribe_required"
     if status == "approved":
         return _run_command(word, chat_id)
+    if status == "expired":
+        telegram.send(messages.expired_message(users.until_of(users.get(chat_id))), chat_id=chat_id)
+        return "expired"
     if status == "pending":
-        telegram.send(PENDING_TEXT, chat_id=chat_id)
+        telegram.send(pending_message(chat_id), chat_id=chat_id)
         return "pending_request"
     return "ignored_foreign_chat"
 
@@ -632,7 +910,14 @@ def handle_message(message: dict) -> str:
 def handle_callback(callback: dict) -> str:
     chat = (callback.get("message") or {}).get("chat") or {}
     chat_id = _chat_id(chat)
+    callback_id = callback.get("id") or ""
     if not chat_id or not users.is_allowed(chat_id):
+        if chat_id and users.status(chat_id) == "expired":
+            telegram.answer_callback(callback_id, "انتهى الاشتراك")
+            telegram.send(
+                messages.expired_message(users.until_of(users.get(chat_id))), chat_id=chat_id
+            )
+            return "expired"
         if _own_chat(chat):
             users.register(
                 chat_id, chat.get("username"), chat.get("first_name"), chat.get("last_name")
@@ -640,11 +925,36 @@ def handle_callback(callback: dict) -> str:
         else:
             return "ignored_foreign_chat"
     data = (callback.get("data") or "").strip()
-    callback_id = callback.get("id") or ""
     message_id = (callback.get("message") or {}).get("message_id")
     if maintenance_on() and not users.is_admin(chat_id):
         telegram.answer_callback(callback_id, MAINTENANCE_TEXT)
         return "maintenance"
+
+    if not users.is_admin(chat_id):
+        allowed = (
+            data.startswith("mkt:")
+            or data.startswith("feed:")
+            or data
+            in (
+                "menu:menu",
+                "menu:market",
+                "menu:signals",
+                "menu:wallet",
+                "menu:membership",
+                "menu:sessions",
+            )
+        )
+        if not allowed:
+            telegram.answer_callback(callback_id, "هذا الزر غير متاح")
+            return "admin_only"
+
+    if data.startswith("feed:"):
+        page = data.split(":", 1)[1].strip()
+        if not page.isdigit():
+            telegram.answer_callback(callback_id, "زر غير معروف")
+            return "bad_button"
+        telegram.answer_callback(callback_id, "⏳ لحظة…")
+        return action_signals(chat_id, int(page))
 
     if data.startswith("adm:"):
         if not users.is_admin(chat_id):
@@ -653,12 +963,15 @@ def handle_callback(callback: dict) -> str:
         parts = data.split(":", 2)
         action = parts[1] if len(parts) > 1 else ""
         arg = parts[2] if len(parts) > 2 else ""
-        if action in ("approve", "block", "unblock"):
+        if action in ("approve", "block", "unblock", "renew"):
             rec = None
             result = "admin_not_found"
             if action == "approve":
                 rec = users.set_status(arg, "approved")
                 result = "admin_approved" if rec else "admin_not_found"
+            elif action == "renew":
+                rec = users.grant(arg, users.GRANT_DAYS, renew=True)
+                result = "admin_renewed" if rec else "admin_not_found"
             elif action == "block":
                 if users.is_admin(arg):
                     result = "admin_protected"
@@ -696,7 +1009,9 @@ def handle_callback(callback: dict) -> str:
             paper.close_at_market(book, target_trade, exit_price)
             paper.save(book)
             telegram.answer_callback(callback_id, "تم الإغلاق")
-            telegram.send_all(messages.close_message(target_trade, paper.stats(book)))
+            portfolio.update_signal(
+                "H1", target_trade, "close", messages.close_message(target_trade, paper.stats(book))
+            )
             action_trades(chat_id)
             return "admin_closed"
         if action == "users":
@@ -721,6 +1036,12 @@ def handle_callback(callback: dict) -> str:
             return handle_admin_command(
                 "/maintenance", ["off" if maintenance_on() else "on"], chat_id
             )
+        if action == "perf":
+            telegram.answer_callback(callback_id, "📈")
+            return action_performance(chat_id)
+        if action == "health":
+            telegram.answer_callback(callback_id, "🩺")
+            return action_health(chat_id)
         if action == "broadcast":
             telegram.answer_callback(callback_id, "📢")
             recipients = len(_broadcast_targets())
