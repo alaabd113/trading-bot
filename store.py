@@ -102,6 +102,7 @@ def kv_set(key: str, value) -> None:
 def snapshot() -> dict:
     """The whole runtime state as one JSON-able dict (/state, backups)."""
     import paper  # local import: paper imports store
+    import portfolio
     import stratbooks
     import users
 
@@ -113,6 +114,7 @@ def snapshot() -> dict:
         "kv": kv(),
         "users": users.all(),
         "strategies": {bid: stratbooks.load(bid) for bid in stratbooks.BOOK_IDS},
+        "club": portfolio.export(),
     }
 
 
@@ -162,4 +164,9 @@ def restore_from_env() -> str:
         for bid, book in strategies.items():
             if isinstance(book, dict) and isinstance(bid, str) and "/" not in bid:
                 _write_json(sdir / f"{bid}.json", book)
+    club = payload.get("club")
+    if isinstance(club, dict):
+        import portfolio
+
+        portfolio.restore_state(club)
     return "restored"

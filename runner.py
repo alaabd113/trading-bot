@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import market
 import messages
 import paper
+import portfolio
 import providers
 import scanner
 import store
@@ -100,12 +101,22 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 trade = paper.open_from_signal(book, sig)
                 if trade:
                     changed_book = True
+                else:
+                    trade = paper.by_key(book, sig.key)
                 now_price = float(candles[-1]["close"])
-                if send:
-                    ok, detail = telegram.send_all(
+                if trade is not None:
+                    ok, detail = portfolio.open_signal(
+                        "H1",
+                        trade,
                         messages.signal_message(sig, trade, now_price=now_price),
                         keyboard=messages.signal_keyboard(sig.key),
-                        admin_keyboard=messages.admin_signal_keyboard(sig.key),
+                        admin_extra=messages.admin_signal_keyboard(sig.key),
+                        send=send,
+                    )
+                elif send:
+                    ok, detail = telegram.send(
+                        messages.signal_message(sig, None, now_price=now_price),
+                        messages.signal_keyboard(sig.key),
                     )
                 else:
                     ok, detail = False, "not_sent_dry_run"
@@ -121,10 +132,9 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
             changed_book = True
             summary = paper.stats(book)
             for trade in closed:
-                if send:
-                    ok, detail = telegram.send_all(messages.close_message(trade, summary))
-                else:
-                    ok, detail = False, "not_sent_dry_run"
+                ok, detail = portfolio.update_signal(
+                    "H1", trade, "close", messages.close_message(trade, summary), send=send
+                )
                 trade["alert"] = detail
                 out["closed"].append(trade)
 

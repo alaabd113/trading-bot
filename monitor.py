@@ -19,7 +19,8 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import messages
 import store
@@ -27,6 +28,9 @@ import telegram
 
 POLL_LIMIT_SECONDS = 150
 PROBLEM = ("stale", "degraded")
+
+NY = ZoneInfo("America/New_York")
+LOCAL = ZoneInfo("Europe/Berlin")
 
 START = time.time()
 _LOOPS: dict = {}
@@ -200,3 +204,41 @@ async def loop() -> None:
         except Exception:  # noqa: BLE001 - monitoring must never stop the bot
             pass
         await asyncio.sleep(interval_seconds())
+
+
+# --------------------------------------------------------------------------- gold session calendar
+
+GOLD_STATES = {"open": "مفتوح", "break": "استراحة يومية", "weekend": "عطلة أسبوعية"}
+
+
+def calendar(now: datetime | None = None) -> tuple[str, datetime | None]:
+    """Gold session state in New York time: open / break / weekend + reopen (Berlin)."""
+    local = (now or datetime.now(timezone.utc)).astimezone(NY)
+    wd = local.weekday()
+    close = local.replace(hour=16, minute=59, second=0, microsecond=0)
+    reopen = local.replace(hour=18, minute=5, second=0, microsecond=0)
+    if wd == 5 or (wd == 4 and local >= close) or (wd == 6 and local < reopen):
+        state = "weekend"
+        reopen += timedelta(days=6 - wd)
+    elif close <= local < reopen:
+        state = "break"
+    else:
+        state = "open"
+        reopen = None
+    return state, reopen.astimezone(LOCAL) if reopen else None
+
+
+def session_info(now: datetime | None = None) -> dict:
+    """Everything the /sessions screen shows, computed for one moment."""
+    moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    state, reopen = calendar(moment)
+    clocks = {}
+    for label, zone in (("طوكيو", "Asia/Tokyo"), ("لندن", "Europe/London"), ("نيويورك", "America/New_York")):
+        clocks[label] = moment.astimezone(ZoneInfo(zone)).strftime("%H:%M")
+    return {
+        "state": state,
+        "state_word": GOLD_STATES.get(state, state),
+        "now_local": moment.astimezone(LOCAL).strftime("%d/%m %H:%M"),
+        "reopen_local": reopen.strftime("%d/%m %H:%M") if reopen else None,
+        "clocks": clocks,
+    }
