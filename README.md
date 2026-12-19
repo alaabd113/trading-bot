@@ -144,6 +144,7 @@ Render المجاني بلا قرص دائم: كل نشر يمسح `data/` (ال
 ## التشغيل / Run
 
 ```bash
+pip install -r requirements.txt
 export TELEGRAM_BOT_TOKEN=...   # never in the repo
 export TELEGRAM_CHAT_ID=...     # the admin chat id
 export CHANNEL_ID=              # optional: required channel (@channel or id)
