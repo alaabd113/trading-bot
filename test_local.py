@@ -301,6 +301,8 @@ def audit(text: str) -> list[str]:
         problems.append("box-drawing separator")
     for line in lines:
         plain = TAG.sub("", line).replace("\ufe0f", "").replace("\u200d", "")
+        for arrow in ("⬆", "⬇", "➡"):
+            plain = plain.replace(arrow, "")
         marks = [i for i, ch in enumerate(plain) if EMOJI.match(ch)]
         if marks and (marks[0] != 0 or len(marks) > 1):
             problems.append("emoji is not one leading icon")
@@ -603,14 +605,21 @@ store._write_json(store._kv_file(), {})
 check("no chat id: not configured yet", telegram.configured() is False)
 check("no chat id: the token alone still polls", telegram.token_present() is True)
 check("no chat id: no owner source", telegram.owner_source() is None)
-check("the first private /start binds the owner", bot.handle_update(
-    {"message": {"chat": {"id": 909090, "type": "private"}, "text": "/start"}}) == "bound_owner+menu")
-check("the owner chat is saved", str(store.kv_get("owner_chat_id")) == "909090")
-check("configured once bound", telegram.configured() is True)
-check("a second chat is ignored after binding", bot.handle_update(
-    {"message": {"chat": {"id": 123456, "type": "private"}, "text": "/balance"}}) == "ignored_foreign_chat")
+check("a first visitor never becomes the owner", telegram.claim_chat("909090", True) is False)
+check(
+    "a private /start without a configured owner is only a pending request",
+    bot.handle_update(
+        {"message": {"chat": {"id": 909090, "type": "private"}, "text": "/start"}}
+    )
+    == "pending_request",
+)
+check("no owner chat was saved", not store.kv_get("owner_chat_id"))
+check("configured stays false without an owner", telegram.configured() is False)
 os.environ["TELEGRAM_CHAT_ID"] = "123456"
-check("the env chat id still wins over the stored one", telegram.owner_chat() == "123456")
+check(
+    "the env chat id is the owner",
+    telegram.owner_chat() == "123456" and telegram.owner_bound() is True,
+)
 
 # --------------------------------------------------------------------------- end to end
 
@@ -666,7 +675,7 @@ check("bot state carries no chat id", "909090" not in json.dumps(bot_payload)
       and "123456" not in json.dumps(bot_payload))
 paper_payload = service.paper_state()
 check("paper payload has the balance", paper_payload["balance"] > 0 and "open_trades" in paper_payload)
-check("version is set", service.VERSION == "2.7")
+check("version is set", service.VERSION == "2.8")
 
 # --------------------------------------------------------------------------- gold strategies
 
@@ -1240,26 +1249,43 @@ check(
     read_data["pairs"]["XAUUSD"]["support"] < read_data["pairs"]["XAUUSD"]["price"]
     and read_data["pairs"]["XAUUSD"]["resistance"] > read_data["pairs"]["XAUUSD"]["price"],
 )
+pair_prices = {
+    "XAUUSD": 3657.89,
+    "BTCUSD": 87250.4,
+    "USDJPY": 157.234,
+    "GBPUSD": 1.26543,
+    "US100": 24123.5,
+}
 full_pairs = {
-    sym: dict(read_data["pairs"]["XAUUSD"], symbol=sym)
+    sym: dict(read_data["pairs"]["XAUUSD"], symbol=sym, price=pair_prices[sym])
     for sym in ("US100", "GBPUSD", "USDJPY", "BTCUSD", "XAUUSD")
 }
 all_read = messages.market_read_message(
     {"at": "2026-12-19T08:00:00+00:00", "provider": "oanda", "pairs": full_pairs},
     None,
 )
+all_lines = all_read.split("\n")
+all_pair_lines = [line for line in all_lines if line.startswith("✅ <code>")]
 check(
-    "all-pairs read lists pairs and passes the rules",
-    "XAU/USD" in all_read and "US100" in all_read and not audit(all_read),
+    "all-pairs read lists every pair and passes the rules",
+    all(sym in all_read for sym in ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100"))
+    and not audit(all_read),
     str(audit(all_read)[:4]),
 )
 check(
-    "all-pairs read is a compact table with one row per pair",
-    "<b>الأصل · السعر · الاتجاه · السيناريو</b>" in all_read
-    and sum(1 for line in all_read.split("\n") if line.startswith("• ")) == 5,
+    "all-pairs read is one line per pair in the legacy layout",
+    all_lines[0] == "📊 قراءة السوق |كل الأزواج|"
+    and len(all_pair_lines) == 5
+    and all(
+        " : " in line and " · " in line and " صاعد " in line and "%" in line
+        and any(arrow in line for arrow in ("⬆️", "⬇️", "➡️"))
+        for line in all_pair_lines
+    )
+    and all_lines[-2].startswith("✅ المصدر : ")
+    and all_lines[-1].startswith("<i>توافق الشموع"),
     all_read,
 )
-order_pos = [all_read.index(messages.CODES[sym]) for sym in ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100")]
+order_pos = [all_read.index(sym) for sym in ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100")]
 check(
     "all-pairs read keeps the fixed pair order",
     order_pos == sorted(order_pos),
@@ -1320,7 +1346,12 @@ check(
     and bool(rec.get("first_seen")),
     str(rec),
 )
-check("pending gets the short auto reply", sent[-1]["text"] == bot.PENDING_TEXT)
+check(
+    "pending gets the welcome with the waiting note and the 1,000 balance",
+    sent[-1]["text"] == bot.pending_message("555001")
+    and "بانتظار" in sent[-1]["text"]
+    and "1,000.00" in sent[-1]["text"],
+)
 check("the auto reply goes to the pending chat", sent[-1]["chat_id"] == "555001")
 check("pending is not among alert recipients", "555001" not in users.approved_ids())
 check(
@@ -1361,7 +1392,7 @@ check(
 )
 check("the menu answers the approved user in their chat", sent[-1]["chat_id"] == "555001")
 _st_result = bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/status"}})
-check("approved user status command", _st_result == "status", str(_st_result))
+check("approved user status command opens the member menu", _st_result == "menu", str(_st_result))
 check("the status answer goes to the approved user", sent[-1]["chat_id"] == "555001")
 
 # a second pending user and a blocked one for the broadcast filter
@@ -1415,7 +1446,7 @@ check(
 )
 check(
     "an approved user cannot run admin commands",
-    bot.handle_update({"message": {"chat": {"id": 555001}, "text": "/approve 555002"}}) == "unknown",
+    bot.handle_update({"message": {"chat": {"id": 555001}, "text": "/approve 555002"}}) == "menu",
 )
 check("the failed admin command changed nothing", users.status("555002") == "pending")
 
@@ -1634,7 +1665,7 @@ sent.clear()
 check(
     "a non-admin cannot run /users or see its keyboard",
     bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/users"}})
-    == "unknown"
+    == "menu"
     and not any(
         str(b.get("callback_data", "")).startswith("adm:")
         for m in sent for row in (m.get("keyboard") or []) for b in row
@@ -1685,7 +1716,12 @@ sent.clear()
 bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/trades"}})
 check(
     "a non-admin /trades carries no admin keyboard",
-    sent and sent[-1]["keyboard"] is None,
+    sent
+    and not any(
+        str(b.get("callback_data", "")).startswith("adm:")
+        for row in (sent[-1].get("keyboard") or [])
+        for b in row
+    ),
     str(sent[-1].get("keyboard") if sent else None),
 )
 sent.clear()
@@ -1999,5 +2035,530 @@ check(
     res == "admin_only" and not sent,
     f"{res} {len(sent)}",
 )
+
+# --------------------------------------------------------------------------- v2.8: subscriptions, performance, monitoring
+
+import monitor  # noqa: E402
+
+# --- subscription by duration
+sent.clear()
+users.register("777001", "sub_user", "Sub", "One")
+check("fresh user is pending", users.status("777001") == "pending")
+check(
+    "admin /approve starts a 30-day subscription",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/approve 777001"}})
+    == "admin_approved"
+    and users.status("777001") == "approved",
+)
+_rec = users.get("777001")
+_until = users.until_of(_rec) or 0
+check(
+    "/approve sets until about 30 days ahead",
+    abs(_until - (time.time() + 30 * 86400)) < 120,
+    str(_until - int(time.time())),
+)
+check("subscription status is approved and active", "777001" in users.approved_ids())
+_approved_text = sent[-1]["text"]
+check(
+    "approval reply shows the expiry date",
+    "ينتهي:" in _approved_text and "برلين" in _approved_text,
+    _approved_text,
+)
+check(
+    "approval reply follows the message rules",
+    not audit(_approved_text),
+    str(audit(_approved_text)[:3]),
+)
+
+_until_before = users.until_of(users.get("777001"))
+sent.clear()
+check(
+    "/grant ID days extends the subscription",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/grant 777001 5"}})
+    == "granted"
+    and abs((users.until_of(users.get("777001")) - _until_before) - 5 * 86400) <= 2,
+    str((users.until_of(users.get("777001")) or 0) - (_until_before or 0)),
+)
+check(
+    "/grant reply shows the expiry and follows the message rules",
+    "ينتهي:" in sent[-1]["text"] and not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+check(
+    "/grant with zero days is refused",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/grant 777001 0"}})
+    == "invalid_grant",
+)
+check(
+    "/grant without args shows usage and is refused",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/grant"}})
+    == "invalid_grant",
+)
+check(
+    "/grant on an unknown user is refused",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/grant 888888 30"}})
+    == "invalid_grant",
+)
+check(
+    "/grant failure reply follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+
+# expired subscription: still registered, no deliveries, told on touch
+_records = users.all()
+_records["777001"]["until"] = int(time.time()) - 60
+users.replace_all(_records)
+check("past until shows the user as expired", users.status("777001") == "expired")
+check("expired user is still registered", users.get("777001") is not None)
+check("expired user is not an alert recipient", "777001" not in users.approved_ids())
+sent.clear()
+ok_e, _detail_e = telegram.send_all("إشارة")
+check(
+    "alerts stop for an expired user",
+    ok_e
+    and "777001" not in [m["chat_id"] for m in sent]
+    and "123456" in [m["chat_id"] for m in sent],
+    str([m["chat_id"] for m in sent]),
+)
+sent.clear()
+check(
+    "expired user messaging /start gets the expiry notice",
+    bot.handle_update({"message": {"chat": {"id": 777001, "type": "private"}, "text": "/start"}})
+    == "expired",
+)
+_exp_text = sent[-1]["text"] if sent else ""
+check(
+    "the expiry notice reaches the user and says the subscription ended",
+    bool(sent) and sent[-1]["chat_id"] == "777001" and "انتهى الاشتراك" in _exp_text,
+    _exp_text,
+)
+check(
+    "the expiry notice follows the message rules",
+    not audit(_exp_text),
+    str(audit(_exp_text)[:3]),
+)
+sent.clear()
+check(
+    "expired user command gets the expiry notice",
+    bot.handle_update({"message": {"chat": {"id": 777001, "type": "private"}, "text": "/balance"}})
+    == "expired",
+)
+sent.clear()
+answers.clear()
+check(
+    "expired user button press is answered with expiry",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "exp1",
+                "data": "menu:balance",
+                "message": {"message_id": 51, "chat": {"id": 777001}},
+            }
+        }
+    )
+    == "expired",
+)
+check(
+    "expired callback answer mentions the subscription",
+    bool(answers) and "انتهى الاشتراك" in answers[-1],
+    str(answers[-1] if answers else None),
+)
+
+sent.clear()
+check(
+    "admin /users shows the expired section and status",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/users"}}) == "admin_users"
+    and "المنتهون" in sent[-1]["text"]
+    and "منتهي" in sent[-1]["text"],
+    sent[-1]["text"][:200],
+)
+check(
+    "the users screen follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+_users_kb = sent[-1]["keyboard"] or []
+check(
+    "/users offers a renew button for the expired user",
+    any(b.get("callback_data") == "adm:renew:777001" for row in _users_kb for b in row),
+    str(_users_kb),
+)
+check(
+    "/users buttons: 18 characters and 64 bytes at most",
+    all(len(b["text"]) <= 18 for row in _users_kb for b in row)
+    and all(len(b["callback_data"].encode()) <= 64 for row in _users_kb for b in row),
+    str([b["text"] for row in _users_kb for b in row]),
+)
+answers.clear()
+sent.clear()
+check(
+    "the renew button reactivates the expired user for 30 days",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "ren1",
+                "data": "adm:renew:777001",
+                "message": {"message_id": 52, "chat": {"id": 123456}},
+            }
+        }
+    )
+    == "admin_renewed"
+    and users.status("777001") == "approved"
+    and (users.until_of(users.get("777001")) or 0) > time.time() + 29 * 86400,
+    str(users.status("777001")),
+)
+check("the renew callback is acknowledged", answers[-1] == "تم")
+
+# the activation button gives 30 days to a pending user
+users.register("777002", "new_sub", "New", "Two")
+sent.clear()
+answers.clear()
+check(
+    "the activation button grants a pending user 30 days",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "act1",
+                "data": "adm:approve:777002",
+                "message": {"message_id": 53, "chat": {"id": 123456}},
+            }
+        }
+    )
+    == "admin_approved"
+    and users.status("777002") == "approved"
+    and abs(users.until_of(users.get("777002")) - (time.time() + 30 * 86400)) < 120,
+)
+check(
+    "the users screen after activation offers renew, not approve",
+    bool(sent)
+    and any(
+        b.get("callback_data") == "adm:renew:777002"
+        for row in (sent[-1]["keyboard"] or [])
+        for b in row
+    )
+    and not any(
+        b.get("callback_data") == "adm:approve:777002"
+        for row in (sent[-1]["keyboard"] or [])
+        for b in row
+    ),
+)
+
+# blocking and unblocking never changes the subscription end
+_until_keep = users.until_of(users.get("777002"))
+users.set_status("777002", "blocked")
+check("blocked user is not an alert recipient", "777002" not in users.approved_ids())
+check(
+    "/grant refuses a blocked user",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/grant 777002 30"}})
+    == "invalid_grant",
+)
+users.unblock("777002")
+check(
+    "unblock restores the same subscription end",
+    users.status("777002") == "approved"
+    and users.until_of(users.get("777002")) == _until_keep,
+)
+
+# legacy approved record without until stays active (migration)
+users.register("777003", "legacy", "Old", "User")
+_records = users.all()
+_records["777003"]["status"] = "approved"
+_records["777003"].pop("until", None)
+users.replace_all(_records)
+check(
+    "a pre-subscription approved record stays active",
+    users.status("777003") == "approved" and "777003" in users.approved_ids(),
+)
+
+# --- /performance (admin only)
+sent.clear()
+check(
+    "admin /performance renders the books",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/performance"}})
+    == "performance"
+    and sent[-1]["chat_id"] == "123456",
+)
+_perf = sent[-1]["text"]
+check(
+    "performance shows balance, trades, win rate, total R and curve",
+    all(
+        token in _perf
+        for token in ("أداء المحافظ", "الرصيد:", "الصفقات:", "نسبة الربح:", "مجموع", "المنحنى:")
+    ),
+    _perf[:300],
+)
+check(
+    "performance covers the H1 book and all five strategies",
+    all(bid in _perf for bid in ("H1", "SAC", "FVG4", "SMC", "CRT_CLOSE", "ALAA_ADV")),
+    _perf[:300],
+)
+check(
+    "performance message follows the message rules",
+    not audit(_perf),
+    str(audit(_perf)[:3]),
+)
+sent.clear()
+check(
+    "/perf is the same screen",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/perf"}})
+    == "performance"
+    and "أداء المحافظ" in sent[-1]["text"],
+)
+sent.clear()
+check(
+    "a non-admin /performance is refused with no data",
+    bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/performance"}})
+    == "menu"
+    and sent[-1]["chat_id"] == "555001"
+    and "الرصيد:" not in sent[-1]["text"],
+    sent[-1]["text"],
+)
+check(
+    "the admin-only refusal follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+_admin_kb2 = messages.admin_menu_keyboard()
+_kb2_cb = {b["callback_data"] for row in _admin_kb2 for b in row}
+check(
+    "admin menu carries the performance and health buttons",
+    {"adm:perf", "adm:health"} <= _kb2_cb,
+)
+check(
+    "the new admin buttons fit the limits",
+    all(len(b["text"]) <= 18 for row in _admin_kb2 for b in row)
+    and all(len(b["callback_data"].encode()) <= 64 for row in _admin_kb2 for b in row),
+)
+sent.clear()
+answers.clear()
+check(
+    "the performance button opens the performance screen",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "pf1",
+                "data": "adm:perf",
+                "message": {"message_id": 54, "chat": {"id": 123456}},
+            }
+        }
+    )
+    == "performance"
+    and "أداء المحافظ" in sent[-1]["text"],
+)
+answers.clear()
+sent.clear()
+check(
+    "a non-admin pressing the performance button is refused",
+    bot.handle_update(
+        {
+            "callback_query": {
+                "id": "pf2",
+                "data": "adm:perf",
+                "message": {"message_id": 55, "chat": {"id": 555001}},
+            }
+        }
+    )
+    == "admin_only"
+    and "أداء المحافظ" not in (sent[-1]["text"] if sent else ""),
+)
+
+# --- monitoring: check states, one alert down, one alert back, /ready
+_kv_clean = store.kv()
+_kv_clean.pop("maintenance_off_at", None)
+store._write_json(store._kv_file(), _kv_clean)
+_now = time.time()
+_good_state = {
+    "last_run": datetime.fromtimestamp(_now - 60, timezone.utc).isoformat(),
+    "last_strategy": datetime.fromtimestamp(_now - 60, timezone.utc).isoformat(),
+    "last_poll": datetime.fromtimestamp(_now - 30, timezone.utc).isoformat(),
+    "last_error": None,
+    "last_strategy_error": None,
+    "poll_error": None,
+}
+check(
+    "monitor: healthy loops read ok",
+    monitor.check(_good_state, now=_now, started=_now - 600, delay=20, maintenance=False)["status"]
+    == "ok",
+)
+_stale_state = dict(_good_state)
+_stale_state["last_run"] = datetime.fromtimestamp(_now - 7200, timezone.utc).isoformat()
+_r_stale = monitor.check(_stale_state, now=_now, started=_now - 600, delay=20, maintenance=False)
+check(
+    "monitor: an old scan timestamp reads stale with the field named",
+    _r_stale["status"] == "stale" and "last_run" in _r_stale["missing"],
+    str(_r_stale),
+)
+_deg_state = dict(_good_state)
+_deg_state["last_strategy_error"] = "XAUUSD 1m: provider timeout"
+_r_deg = monitor.check(_deg_state, now=_now, started=_now - 600, delay=20, maintenance=False)
+check(
+    "monitor: a recorded error reads degraded",
+    _r_deg["status"] == "degraded" and "last_strategy_error" in _r_deg["errors"],
+    str(_r_deg),
+)
+check(
+    "monitor: a fresh boot is still starting",
+    monitor.check({}, now=_now, started=_now, delay=20, maintenance=False)["status"] == "starting",
+)
+check(
+    "monitor: maintenance reads maintenance not stale",
+    monitor.check(_stale_state, now=_now, started=_now - 600, delay=20, maintenance=True)["status"]
+    == "maintenance",
+)
+_old_poll = dict(_good_state)
+_old_poll["last_poll"] = datetime.fromtimestamp(_now - 600, timezone.utc).isoformat()
+_r_poll = monitor.check(_old_poll, now=_now, started=_now - 600, delay=20, maintenance=False)
+check(
+    "monitor: a silent telegram poller reads stale",
+    _r_poll["status"] == "stale" and "last_poll" in _r_poll["missing"],
+    str(_r_poll),
+)
+
+store.kv_set("monitor_status", "ok")
+store.kv_set("monitor_signature", "")
+sent.clear()
+_tick1 = monitor.tick(_stale_state, now=_now, started=_now - 600, delay=20, maintenance=False)
+check(
+    "monitor: first stale check alerts the owner once",
+    _tick1["alert"] == "down"
+    and bool(sent)
+    and sent[-1]["chat_id"] == "123456"
+    and "تعطل" in sent[-1]["text"],
+    str(_tick1),
+)
+check(
+    "the monitor down alert follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+def _shifted(base: dict, moment: float, **overrides) -> dict:
+    shifted = dict(base)
+    for key in ("last_run", "last_strategy"):
+        if key in shifted and shifted[key]:
+            shifted[key] = datetime.fromtimestamp(moment - 60, timezone.utc).isoformat()
+    shifted["last_poll"] = datetime.fromtimestamp(moment - 30, timezone.utc).isoformat()
+    shifted.update(overrides)
+    return shifted
+
+
+sent.clear()
+_tick2 = monitor.tick(_stale_state, now=_now + 60, started=_now - 600, delay=20, maintenance=False)
+check(
+    "monitor: the same problem is not re-sent",
+    _tick2["alert"] is None and not sent,
+    str(_tick2),
+)
+sent.clear()
+_good2 = _shifted(_good_state, _now + 120)
+_tick3 = monitor.tick(_good2, now=_now + 120, started=_now - 600, delay=20, maintenance=False)
+check(
+    "monitor: recovery alerts the owner",
+    _tick3["alert"] == "back" and bool(sent) and "رجع" in sent[-1]["text"],
+    str(_tick3),
+)
+check(
+    "the monitor recovery alert follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+sent.clear()
+_good3 = _shifted(_good_state, _now + 180)
+_tick4 = monitor.tick(_good3, now=_now + 180, started=_now - 600, delay=20, maintenance=False)
+check("monitor: steady ok sends nothing", _tick4["alert"] is None and not sent)
+sent.clear()
+_deg2 = _shifted(_deg_state, _now + 240, last_strategy_error="XAUUSD 1m: provider timeout")
+_tick5 = monitor.tick(_deg2, now=_now + 240, started=_now - 600, delay=20, maintenance=False)
+check(
+    "monitor: a new failing set alerts again",
+    _tick5["alert"] == "down" and bool(sent) and "خطأ الاستراتيجيات" in sent[-1]["text"],
+    str(_tick5),
+)
+
+# the admin health screen reflects the same check
+sent.clear()
+answers.clear()
+_loop_backup = dict(service._loop_state)
+try:
+    service._loop_state.update(_good_state)
+    monitor.bind(service._loop_state, 0.0)
+    check(
+        "the admin health screen opens from the button",
+        bot.handle_update(
+            {
+                "callback_query": {
+                    "id": "hl1",
+                    "data": "adm:health",
+                    "message": {"message_id": 56, "chat": {"id": 123456}},
+                }
+            }
+        )
+        == "health"
+        and "صحة البوت" in sent[-1]["text"]
+        and "طبيعي" in sent[-1]["text"],
+        sent[-1]["text"],
+    )
+    check(
+        "the health screen follows the message rules",
+        not audit(sent[-1]["text"]),
+        str(audit(sent[-1]["text"])[:3]),
+    )
+    sent.clear()
+    check(
+        "admin /health command returns the health screen",
+        bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/health"}}) == "health"
+        and "صحة البوت" in sent[-1]["text"],
+    )
+finally:
+    monitor.bind({}, 0.0)
+    service._loop_state.clear()
+    service._loop_state.update(_loop_backup)
+
+# /ready: light public word, no numbers, 503 only when stale
+client2 = TestClient(service.app)
+_loop_backup = dict(service._loop_state)
+try:
+    service._loop_state.update(
+        {
+            "last_run": datetime.fromtimestamp(time.time() - 60, timezone.utc).isoformat(),
+            "last_strategy": datetime.fromtimestamp(time.time() - 60, timezone.utc).isoformat(),
+            "last_poll": datetime.fromtimestamp(time.time() - 10, timezone.utc).isoformat(),
+            "last_error": None,
+            "last_strategy_error": None,
+            "poll_error": None,
+        }
+    )
+    _ready_ok = client2.get("/ready")
+    _ready_body = _ready_ok.json()
+    check(
+        "/ready answers ok with only a status word and version",
+        _ready_ok.status_code == 200
+        and set(_ready_body.keys()) == {"status", "version"}
+        and _ready_body["status"] == "ok"
+        and _ready_body["version"] == "2.8",
+        str(_ready_body),
+    )
+    service._loop_state["last_run"] = datetime.fromtimestamp(
+        time.time() - 7200, timezone.utc
+    ).isoformat()
+    _ready_stale = client2.get("/ready")
+    check(
+        "/ready returns 503 when the scan loop is stale",
+        _ready_stale.status_code == 503 and _ready_stale.json().get("status") == "stale",
+        str(_ready_stale.status_code) + " " + str(_ready_stale.text),
+    )
+finally:
+    service._loop_state.clear()
+    service._loop_state.update(_loop_backup)
+
+health_ready = json.loads(service.health().body)
+check(
+    "health reports the monitor block and version 2.8",
+    health_ready.get("version") == "2.8"
+    and isinstance(health_ready.get("monitor"), dict)
+    and "status" in health_ready["monitor"],
+    str(health_ready.get("monitor")),
+)
+check("/ready is listed in the root endpoints", "/ready" in routes)
 
 print(f"\n{PASSED} checks passed")
