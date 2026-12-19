@@ -456,11 +456,11 @@ answers: list[str] = []
 
 
 def fake_send(text, keyboard=None, chat_id=None):
-    sent.append({"text": text, "keyboard": keyboard})
+    sent.append({"text": text, "keyboard": keyboard, "chat_id": chat_id})
     return True, "sent"
 
 
-def fake_edit(message_id, text, keyboard=None):
+def fake_edit(message_id, text, keyboard=None, chat_id=None):
     edits.append({"message_id": message_id, "text": text})
     return True, "edited"
 
@@ -582,6 +582,502 @@ check("bot state carries no chat id", "909090" not in json.dumps(bot_payload)
       and "123456" not in json.dumps(bot_payload))
 paper_payload = service.paper_state()
 check("paper payload has the balance", paper_payload["balance"] > 0 and "open_trades" in paper_payload)
-check("version is set", service.VERSION == "2.2")
+check("version is set", service.VERSION == "2.5")
+
+# --------------------------------------------------------------------------- gold strategies
+
+import base64  # noqa: E402
+import gzip  # noqa: E402
+import time  # noqa: E402
+
+import strategies  # noqa: E402
+import strategy_messages  # noqa: E402
+import stratbooks  # noqa: E402
+import strategy_runner  # noqa: E402
+
+TS0 = 1797534000
+
+
+def bars_from(rows, step=900, ts0=TS0):
+    return [
+        {"ts": int(ts0 + i * step), "open": o, "high": h, "low": l, "close": c}
+        for i, (o, h, l, c) in enumerate(rows)
+    ]
+
+
+# --- detection rules, same scenarios as the engine
+
+sac_rows = [(100.0, 100.6, 99.4, 100.0)] * 5 + [
+    (100.0, 101.0, 99.0, 100.0),
+    (99.5, 103.0, 98.5, 102.5),
+    (102.0, 104.0, 100.5, 103.0),
+]
+sac_enriched = strategies.enrich(bars_from(sac_rows))
+sac_sig = strategies.eval_hermes_sac(sac_enriched)
+check("SAC detects the sweep-and-close setup", sac_sig is not None)
+check("SAC entry is the retest level", sac_sig["entry"] == 99.76, str(sac_sig["entry"]))
+check("SAC stop sits under the swept low", sac_sig["stop"] == 98.3, str(sac_sig["stop"]))
+check("SAC target is the measured level", sac_sig["tp1"] == 104.6, str(sac_sig["tp1"]))
+check("SAC is a limit order", sac_sig["entry_type"] == "limit" and sac_sig["direction"] == "buy")
+
+crt_rows = [(100.0, 100.6, 99.4, 100.0)] * 17 + [
+    (101.0, 102.0, 100.0, 101.5),
+    (101.0, 101.8, 99.0, 101.0),
+    (101.2, 103.0, 101.0, 102.5),
+]
+crt_e = strategies.enrich(bars_from(crt_rows))
+crt_orig = strategies.eval_crt_cisd_gold(crt_e)
+crt_close = strategies.eval_crt_cisd_close(crt_e, 2.0)
+check("CRT limit reference detected", crt_orig is not None and crt_orig["entry"] == 101.0)
+check("CRT close version enters at c3 close", crt_close is not None and crt_close["entry"] == 102.5)
+check("CRT close stop is widened by 2$", crt_close["stop"] == 96.8, str(crt_close["stop"]))
+check("CRT close targets unchanged", crt_close["tp1"] == 105.4 and crt_close["tp2"] == 108.7)
+
+smc_rows = [(4000.0, 4005.0, 3995.0, 4000.0)] * 40
+smc_rows[28] = (3990, 3995, 3970, 3985)
+smc_rows[29] = (3985, 4010, 3980, 4005)
+smc_rows[30] = (4005, 4020, 4000, 4010)
+smc_rows[31] = (4010, 4015, 3990, 3995)
+smc_rows[32] = (3995, 4000, 3980, 3990)
+smc_rows[33] = (3990, 4030, 3985, 4025)
+smc_rows[34] = (4025, 4050, 4020, 4040)
+smc_rows[35] = (4040, 4045, 4010, 4020)
+smc_rows[36] = (4020, 4030, 3990, 4000)
+smc_rows[37] = (4000, 4010, 3998, 4008)
+smc_rows[38] = (4008, 4010, 3999, 4002)
+smc_rows[39] = (4006, 4020, 4005, 4016)
+smc_e = strategies.enrich(bars_from(smc_rows))
+smc_sig = strategies.eval_alaa_smc_gold(smc_e)
+check("SMC detects the golden-zone engulfing", smc_sig is not None)
+check("SMC enters at the close", smc_sig["entry"] == 4016.0 and smc_sig["direction"] == "buy")
+check("SMC stop is the structure low", smc_sig["stop"] == 3990.0, str(smc_sig["stop"]))
+check("SMC target is 2R", abs((smc_sig["tp1"] - smc_sig["entry"]) / smc_sig["risk"] - 2.0) < 0.02)
+
+h4_rows = [(3000, 3004, 2996, 3000)] * 25
+h4_rows[7] = (3000, 3006, 2980, 2990)
+h4_rows[8] = (2985, 2988, 2970, 2978)
+h4_rows[9] = (2980, 3010, 2976, 3005)
+h4_rows[10] = (3005, 3020, 3000, 3015)
+h4_rows[11] = (3015, 3030, 3010, 3025)
+h4_rows[12] = (3025, 3040, 3020, 3035)
+h4_rows[13] = (3035, 3038, 3005, 3010)
+h4_rows[14] = (3010, 3025, 3000, 3020)
+h4_rows[15] = (3020, 3025, 2995, 3000)
+h4_rows[16] = (3000, 3005, 2990, 2995)
+h4_rows[17] = (2995, 3035, 2992, 3030)
+h4_rows[18] = (3030, 3045, 3025, 3040)
+h4_rows[19] = (3040, 3055, 3035, 3050)
+h4_rows[20] = (3050, 3070, 3045, 3065)
+h4_rows[21] = (3065, 3068, 3035, 3040)
+h4_rows[22] = (3040, 3055, 3030, 3050)
+h4_rows[23] = (3050, 3052, 3020, 3025)
+h4_rows[24] = (3025, 3030, 3010, 3015)
+h4_e = strategies.enrich(bars_from(h4_rows, step=14400))
+check("H4 structure read as bullish", strategies.four_point_ms(h4_e[-25:]) == "BULLISH")
+fvg_rows = [(4000, 4002, 3998, 4000)] * 40
+fvg_rows[35] = (4000, 4006, 3999, 4002)
+fvg_rows[36] = (4003, 4016, 4002, 4014)
+fvg_rows[37] = (4014, 4024, 4010, 4022)
+fvg_rows[38] = (4022, 4023, 4015, 4018)
+fvg_rows[39] = (4018, 4020, 4009, 4010)
+fvg_sig = strategies.eval_fvg_four_rules(strategies.enrich(bars_from(fvg_rows)), h4_e)
+check("FVG four rules detects the aligned gap", fvg_sig is not None)
+check("FVG entry is the gap midpoint", fvg_sig["entry"] == 4008.0, str(fvg_sig["entry"]))
+check("FVG entry is a limit", fvg_sig["entry_type"] == "limit")
+
+gate_sig = {"family": "CORE_HERMES_TALARIA", "rr": 2.5, "entry": 4000.0, "stop": 3990.0,
+            "tp1": 4025.0, "direction": "buy"}
+check("gate passes a valid signal", strategies.v31_gate(gate_sig, 4001.0, 5.0))
+check("gate rejects a far entry", not strategies.v31_gate(gate_sig, 4020.0, 5.0))
+check("gate rejects a tp1 closer than 3$", not strategies.v31_gate({**gate_sig, "tp1": 4002.0}, 4001.0, 5.0))
+check("ADX filter blocks an opposing strong trend", strategies.adx_blocks(gate_sig, {"adx": 30.0, "bias": "BEARISH_DI"}))
+check("ADX filter allows the aligned trend", not strategies.adx_blocks(gate_sig, {"adx": 30.0, "bias": "BULLISH_DI"}))
+check("risk cap allows 15$ at 4000", strategies.risk_cap_ok({"entry": 4000.0, "stop": 3985.0}))
+check("risk cap rejects 16$ at 4000", not strategies.risk_cap_ok({"entry": 4000.0, "stop": 3984.0}))
+_adv_sig, adv_diag = strategies.alaa_advanced_signal({tf: [] for tf in strategies.TFS})
+check("Alaa advanced waits for warm-up", _adv_sig is None and "warmup" in (adv_diag.get("note") or ""))
+
+# --- strategy books: limit fill, partials, cost, stop, expiry, persistence
+
+book = stratbooks.fresh("SAC")
+check("strategy book starts at 1 000", book["balance"] == 1000.0)
+sig_x = dict(sac_sig, t=TS0)
+sig_x["key"] = "x"
+ev = stratbooks.create_signal(book, "SAC", sig_x, "XAUUSD")
+check("limit signal waits as a pending order", ev is None and len(book["pending"]) == 1)
+check("pending order is not an open trade yet", len(stratbooks.open_trades(book)) == 0)
+check(
+    "the same signal is not taken twice",
+    stratbooks.create_signal(book, "SAC", sig_x, "XAUUSD") is None and len(book["pending"]) == 1,
+)
+fill_bar = {"ts": TS0 + 900, "open": 100.0, "high": 100.5, "low": 99.0, "close": 100.0}
+ev = stratbooks.advance(book, "SAC", {"XAUUSD": [fill_bar]})
+check("limit fills when a bar trades through the level", len(ev) == 1 and ev[0]["type"] == "open")
+trade_x = ev[0]["trade"]
+check("filled trade opens at the limit price", trade_x["entry"] == 99.76 and trade_x["status"] == "open")
+check("trade risks 1% of the book", abs(trade_x["risk_usd"] - 10.0) < 0.01, str(trade_x["risk_usd"]))
+tp1_bar = {"ts": TS0 + 1800, "open": 100.0, "high": 104.7, "low": 99.9, "close": 104.5}
+ev = stratbooks.advance(book, "SAC", {"XAUUSD": [fill_bar, tp1_bar]})
+check(
+    "TP1 banks a third and moves the stop to entry",
+    not ev and trade_x["hit1"] and trade_x["be_armed"] and trade_x["stop_now"] == trade_x["entry"],
+)
+tp2_bar = {"ts": TS0 + 2700, "open": 104.5, "high": 105.0, "low": 103.5, "close": 104.8}
+ev = stratbooks.advance(book, "SAC", {"XAUUSD": [fill_bar, tp1_bar, tp2_bar]})
+check(
+    "TP2 closes the rest at target",
+    len(ev) == 1 and ev[0]["type"] == "close" and ev[0]["trade"]["reason"] == "target",
+)
+closed_x = ev[0]["trade"]
+r1 = abs(sac_sig["tp1"] - sac_sig["entry"]) / trade_x["risk_price"]
+r2 = abs(sac_sig["tp2"] - sac_sig["entry"]) / trade_x["risk_price"]
+cost_r = 0.0001 * sac_sig["entry"] / trade_x["risk_price"]
+expected_r = round((r1 + 2 * r2) / 3.0 - cost_r, 2)
+check(
+    "partials and cost match the tested management",
+    abs(closed_x["r"] - expected_r) <= 0.01,
+    f"{closed_x['r']} vs {expected_r}",
+)
+check(
+    "balance moves by the booked P&L (risk x R)",
+    abs(book["balance"] - (1000 + closed_x["pnl"])) < 0.001
+    and abs(closed_x["pnl"] - trade_x["risk_usd"] * closed_x["r"]) < 0.05,
+    str(closed_x["pnl"]),
+)
+
+book_exp = stratbooks.fresh("SAC")
+sig_exp = dict(sac_sig, t=TS0)
+sig_exp["key"] = "exp"
+stratbooks.create_signal(book_exp, "SAC", sig_exp, "XAUUSD")
+no_fill = [
+    {"ts": TS0 + 900 * (k + 1), "open": 101.0, "high": 101.5, "low": 100.5, "close": 101.0}
+    for k in range(16)
+]
+ev = stratbooks.advance(book_exp, "SAC", {"XAUUSD": no_fill})
+check(
+    "unfilled limit expires after 16 bars",
+    ev == [] and len(book_exp["pending"]) == 0 and len(book_exp.get("expired") or []) == 1,
+)
+
+book_stop = stratbooks.fresh("SMC")
+smc_t = dict(smc_sig, t=TS0)
+ev = stratbooks.create_signal(book_stop, "SMC", smc_t, "XAUUSD")
+check("market signal opens at once", bool(ev) and ev["type"] == "open")
+stop_bar = {
+    "ts": TS0 + 900,
+    "open": smc_sig["entry"],
+    "high": smc_sig["entry"] + 1,
+    "low": smc_sig["stop"] - 1,
+    "close": smc_sig["stop"] - 0.5,
+}
+ev = stratbooks.advance(book_stop, "SMC", {"XAUUSD": [stop_bar]})
+check(
+    "stop closes the trade at -1R",
+    len(ev) == 1 and ev[0]["trade"]["reason"] == "stop" and abs(ev[0]["trade"]["r_gross"] + 1.0) < 1e-6,
+)
+check("net R is below -1 because of cost", ev[0]["trade"]["r"] < -1.0)
+stratbooks.save(book_stop)
+check("strategy book survives a reload", stratbooks.load("SMC")["balance"] == book_stop["balance"])
+
+# --- state snapshot / restore from the environment
+
+snap = {
+    "version": 1,
+    "paper": {
+        "created_at": "2026-12-16T14:46:21+00:00",
+        "start_balance": 1000.0,
+        "balance": 1079.89,
+        "next_id": 3,
+        "trades": [{"id": 1, "key": "k", "status": "closed", "pnl": 2.0}],
+        "curve": [1000.0, 1079.89],
+    },
+    "store": {"seen": ["k1", "k2"], "log": [{"key": "k1"}], "last_bars": {"XAUUSD": 1797534000}, "last_error": None},
+    "kv": {"tg_offset": 388117127},
+    "users": {"777": {"id": "777", "status": "approved", "first_seen": "2026-12-18T10:00:00+00:00"}},
+    "strategies": {"SAC": {"balance": 1005.0, "trades": [], "pending": [], "curve": [1000.0, 1005.0]}},
+}
+blob = base64.b64encode(gzip.compress(json.dumps(snap).encode())).decode()
+for path in (store.data_dir() / "paper.json", store._file(), store._kv_file(), store.data_dir() / "users.json"):
+    if path.exists():
+        path.unlink()
+sdir = store.data_dir() / "strategies"
+if sdir.exists():
+    for p in sdir.iterdir():
+        p.unlink()
+os.environ["PAPER_STATE_GZ"] = blob
+check("restore rebuilds state on a fresh disk", store.restore_from_env() == "restored")
+check("restored paper balance is the old one", paper.load()["balance"] == 1079.89)
+check("restored paper trade survives", len(paper.load()["trades"]) == 1)
+check("restored seen keys survive", store.load()["seen"] == ["k1", "k2"])
+check("restored kv survives", store.kv_get("tg_offset") == 388117127)
+import users as users_mod  # noqa: E402
+
+check(
+    "restored users survive",
+    (users_mod.get("777") or {}).get("status") == "approved",
+    str(users_mod.get("777")),
+)
+check("restored strategy book survives", stratbooks.load("SAC")["balance"] == 1005.0)
+check("restore is a no-op when state exists", store.restore_from_env() == "exists")
+os.environ.pop("PAPER_STATE_GZ", None)
+
+# --- strategy runner with synthetic candles (no network)
+
+for p in sdir.iterdir():
+    p.unlink()
+
+last15 = (int(time.time()) // 900) * 900 - 900
+flat15 = (4000.0, 4010.0, 3990.0, 4000.0)
+gold_rows = [flat15] * 147 + [
+    flat15,
+    (3992.0, 4040.0, 3988.0, 4038.0),
+    (4030.0, 4050.0, 4005.0, 4040.0),
+]
+gold15 = bars_from(gold_rows, step=900, ts0=last15 - (len(gold_rows) - 1) * 900)
+flat15_rows = bars_from([(100.0, 101.0, 99.0, 100.0)] * 300, step=900,
+                        ts0=last15 - 299 * 900)
+flat_h4 = bars_from([(4000.0, 4010.0, 3990.0, 4000.0)] * 100, step=14400,
+                    ts0=int(time.time()) - 100 * 14400)
+tiny = {
+    "1m": bars_from([flat15] * 10, step=60, ts0=int(time.time()) - 700),
+    "5m": bars_from([flat15] * 10, step=300, ts0=int(time.time()) - 3600),
+    "1h": bars_from([flat15] * 10, step=3600, ts0=int(time.time()) - 40000),
+    "1d": bars_from([flat15] * 10, step=86400, ts0=int(time.time()) - 900000),
+}
+
+
+def fake_fetch(symbol, interval, count=None):
+    if interval == "15m":
+        return gold15 if symbol == "XAUUSD" else flat15_rows
+    if interval == "4h":
+        return flat_h4
+    if interval in tiny:
+        return tiny[interval]
+    raise RuntimeError("unexpected interval " + interval)
+
+
+providers.fetch_candles = fake_fetch
+res = strategy_runner.run_once(send=False)
+check("strategy cycle runs all five books", set(res["books"]) == set(stratbooks.BOOK_IDS))
+check("strategy cycle reports no errors", res["errors"] == [], str(res["errors"]))
+sac_book = stratbooks.load("SAC")
+check("SAC signal becomes a pending order in its own book", len(sac_book["pending"]) == 1)
+order = sac_book["pending"][0]
+check("SAC pending entry is the retest level", abs(order["entry"] - 4002.56) < 0.01, str(order["entry"]))
+check("strategy book keeps its own 1 000 start", sac_book["balance"] == 1000.0)
+strategy_runner.run_once(send=False)
+check("same closed bar is not evaluated twice", len(stratbooks.load("SAC")["pending"]) == 1)
+check("the other books stay at their start balance", stratbooks.load("FVG4")["balance"] == 1000.0)
+
+# --- new endpoints, health and templates
+
+check("/strategies route", "/strategies" in routes)
+check("/state route", "/state" in routes)
+strat_payload = service.strategies_state()
+check("strategies payload lists five books", strat_payload["count"] == 5 and len(strat_payload["books"]) == 5)
+state_payload = service.state_snapshot()
+check(
+    "state snapshot carries paper, store, kv and strategies",
+    {"paper", "store", "kv", "strategies"} <= set(state_payload),
+)
+check("health reports the five strategy books", set(stratbooks.BOOK_IDS) <= set(health_body["strategies"]))
+check("health reports the state restore result", "state_restore" in health_body)
+check("strategies command", bot.handle_update(
+    {"message": {"chat": {"id": 123456}, "text": "/strategies"}}) == "strategies")
+check(
+    "strategies command lists the books",
+    "الاستراتيجيات" in sent[-1]["text"] and "هرمس ساك" in sent[-1]["text"],
+)
+
+for label, text in (
+    ("strategy_open", strategy_messages.strategy_open_message("SAC", trade_x)),
+    ("strategy_close", strategy_messages.strategy_close_message("SAC", closed_x, stratbooks.stats(book))),
+    ("strategies_list", strategy_messages.strategies_message([stratbooks.summary("SAC")])),
+):
+    problems = audit(text)
+    check(f"template {label}: every rule holds", not problems, str(problems[:4]))
+
+
+
+# --------------------------------------------------------------------------- multi-user + admin
+
+import users  # noqa: E402
+
+users.replace_all({})
+os.environ["TELEGRAM_CHAT_ID"] = "123456"
+sent.clear()
+edits.clear()
+
+check(
+    "stranger /start registers as pending",
+    bot.handle_update(
+        {
+            "message": {
+                "chat": {"id": 555001, "type": "private", "username": "newbie", "first_name": "New"},
+                "text": "/start",
+            }
+        }
+    )
+    == "pending_request",
+)
+rec = users.get("555001")
+check(
+    "pending user saved with id, username, name and first_seen",
+    rec is not None
+    and rec["status"] == "pending"
+    and rec.get("username") == "newbie"
+    and rec.get("name") == "New"
+    and bool(rec.get("first_seen")),
+    str(rec),
+)
+check("pending gets the short auto reply", sent[-1]["text"] == bot.PENDING_TEXT)
+check("the auto reply goes to the pending chat", sent[-1]["chat_id"] == "555001")
+check("pending is not among alert recipients", "555001" not in users.approved_ids())
+check(
+    "pending command gets the same short reply",
+    bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/balance"}})
+    == "pending_request",
+)
+check(
+    "unregistered /balance is still ignored",
+    bot.handle_update({"message": {"chat": {"id": 555099, "type": "private"}, "text": "/balance"}})
+    == "ignored_foreign_chat",
+)
+
+check(
+    "admin /users lists the pending user",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/users"}}) == "admin_users",
+)
+check(
+    "the list shows the pending section and the id",
+    "المنتظرون" in sent[-1]["text"] and "555001" in sent[-1]["text"],
+    sent[-1]["text"],
+)
+problems = audit(sent[-1]["text"])
+check("admin users template follows the message rules", not problems, str(problems[:4]))
+
+check(
+    "admin approves a user",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/approve 555001"}}) == "admin_approved",
+)
+check("the user is approved", users.status("555001") == "approved")
+check("approved user is an alert recipient", "555001" in users.approved_ids())
+
+sent.clear()
+check(
+    "approved user opens the menu",
+    bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/start"}})
+    == "menu",
+)
+check("the menu answers the approved user in their chat", sent[-1]["chat_id"] == "555001")
+_st_result = bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/status"}})
+check("approved user status command", _st_result == "status", str(_st_result))
+check("the status answer goes to the approved user", sent[-1]["chat_id"] == "555001")
+
+# a second pending user and a blocked one for the broadcast filter
+users.register("555002", "waiter", "Wait", None)
+users.set_status("555002", "pending")
+users.register("555003", "blockedguy", "Blocked", None)
+users.set_status("555003", "blocked")
+sent.clear()
+ok, detail = telegram.send_all("تنبيه")
+check("broadcast reports sent", ok is True and detail == "sent")
+targets = [m["chat_id"] for m in sent]
+check(
+    "broadcast reaches the admin and approved users only",
+    set(targets) == {"123456", "555001"},
+    str(targets),
+)
+
+check(
+    "admin blocks a user",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/block 555001"}}) == "admin_blocked",
+)
+check("the user is blocked", users.status("555001") == "blocked")
+sent.clear()
+check(
+    "blocked user gets no reply",
+    bot.handle_update({"message": {"chat": {"id": 555001, "type": "private"}, "text": "/start"}})
+    == "blocked_user",
+)
+check("blocked user gets no message", len(sent) == 0)
+check("blocked user is not an alert recipient", "555001" not in users.approved_ids())
+check(
+    "admin cannot be blocked",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/block 123456"}}) == "admin_protected",
+)
+check("the admin is still admin", users.status("123456") == "admin")
+check(
+    "admin unblocks a user",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/unblock 555001"}}) == "admin_unblocked",
+)
+check("unblock returns an approved user to approved", users.status("555001") == "approved")
+users.set_status("555002", "blocked")
+users.unblock("555002")
+check("unblock returns a pending user to pending", users.status("555002") == "pending")
+check(
+    "approving an unknown id says so",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/approve 999999"}}) == "admin_not_found",
+)
+check(
+    "approve without an id asks for one",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/approve"}}) == "admin_usage",
+)
+check(
+    "an approved user cannot run admin commands",
+    bot.handle_update({"message": {"chat": {"id": 555001}, "text": "/approve 555002"}}) == "unknown",
+)
+check("the failed admin command changed nothing", users.status("555002") == "pending")
+
+snap_now = service.state_snapshot()
+check("state snapshot carries the users", "users" in snap_now and "555001" in snap_now["users"])
+
+health_after = json.loads(service.health().body)
+check(
+    "health reports the user counts",
+    health_after["users"]["approved"] >= 2 and health_after["users"]["pending"] >= 1,
+    str(health_after.get("users")),
+)
+check("admin route listed", "/admin" in routes)
+
+# --- the admin web page
+
+os.environ["ADMIN_TOKEN"] = "admin-test-token-123"
+from fastapi.testclient import TestClient  # noqa: E402
+
+client = TestClient(service.app)
+resp = client.get("/admin")
+check("admin page without token is 403", resp.status_code == 403, str(resp.status_code))
+resp = client.get("/admin", params={"token": "wrong"})
+check("admin page with a wrong token is 403", resp.status_code == 403)
+resp = client.get("/admin", params={"token": "admin-test-token-123"})
+check("admin page with the token loads", resp.status_code == 200)
+check(
+    "admin page lists the users in Arabic",
+    "555001" in resp.text and "555002" in resp.text and 'dir="rtl"' in resp.text,
+    resp.text[:200],
+)
+check("admin page has approve/block forms", 'value="approve"' in resp.text and 'value="block"' in resp.text)
+resp = client.post("/admin", data={"id": "555002", "action": "approve"})
+check("admin POST without token is 403", resp.status_code == 403)
+resp = client.post(
+    "/admin", data={"token": "admin-test-token-123", "id": "555002", "action": "approve"}
+)
+check("admin POST approve works", resp.status_code == 200 and users.status("555002") == "approved")
+resp = client.post(
+    "/admin", data={"token": "admin-test-token-123", "id": "555002", "action": "block"}
+)
+check("admin POST block works", users.status("555002") == "blocked")
+resp = client.post(
+    "/admin", data={"token": "admin-test-token-123", "id": "555002", "action": "unblock"}
+)
+check("admin POST unblock works", users.status("555002") == "approved")
+resp = client.post(
+    "/admin", data={"token": "admin-test-token-123", "id": "123456", "action": "block"}
+)
+check("admin page refuses to block the admin", users.status("123456") == "admin")
+os.environ.pop("ADMIN_TOKEN", None)
+resp = client.get("/admin", params={"token": "admin-test-token-123"})
+check("admin page is 403 when ADMIN_TOKEN is unset", resp.status_code == 403)
 
 print(f"\n{PASSED} checks passed")
