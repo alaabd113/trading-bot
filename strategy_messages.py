@@ -119,7 +119,7 @@ def strategy_close_message(book_id: str, trade: dict, stats: dict | None = None)
         f"{pnl_icon} R : {signed(trade.get('r') or 0.0)}R",
         f"✅ Balance : {usd(trade.get('balance_after') or 0.0)} $",
     ]
-    note = f"{strategy_label(book_id)} · {result_text}"
+    note = f"{result_text} · {strategy_label(book_id)}"
     if stats:
         note += f" · نسبة النجاح: {code(percent(stats['wins'], stats['closed']))}"
     note += " · ورقي"
