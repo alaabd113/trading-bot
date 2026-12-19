@@ -94,17 +94,16 @@ def bind_owner(chat_id) -> bool:
 
 
 def claim_chat(chat_id, private: bool = True) -> bool:
-    """Whether this chat may be served.
+    """Whether this chat is the configured owner.
 
-    The bound owner always may. Before anything is bound, the first private chat
-    that writes is bound and served, so /start alone is enough to set the bot up.
+    Ownership is never granted to the first visitor: without TELEGRAM_CHAT_ID
+    (or a previously stored owner) every chat is a regular user and goes
+    through the approval flow.
     """
     current = owner_chat()
-    if current:
-        return str(chat_id) == current
-    if not private:
+    if not current:
         return False
-    return bind_owner(chat_id)
+    return str(chat_id) == current
 
 
 def configured() -> bool:

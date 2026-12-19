@@ -168,8 +168,14 @@ def register(chat_id, username=None, first_name=None, last_name=None) -> dict:
     return rec
 
 
-def grant(chat_id, days: int = GRANT_DAYS) -> dict | None:
-    """Start or extend a subscription by *days*. Blocked/admin/sim refused."""
+def grant(chat_id, days: int = GRANT_DAYS, renew: bool = True, request_id: int = 0) -> dict | None:
+    """Start or extend a subscription by *days*. Blocked/admin/sim refused.
+
+    ``renew=True`` adds days on top of an active subscription; ``renew=False``
+    only activates a pending or expired one (an already active member is left
+    as is, so a replayed approval button never extends twice). ``request_id``
+    (the Telegram message id of /grant) makes a redelivered command a no-op.
+    """
     try:
         days = int(days)
     except (TypeError, ValueError):
@@ -183,12 +189,18 @@ def grant(chat_id, days: int = GRANT_DAYS) -> dict | None:
     rec = records.get(cid)
     if not rec or rec.get("sim") or rec.get("status") == "blocked":
         return None
+    if request_id and int(request_id) <= int(rec.get("last_grant_msg") or 0):
+        return rec
+    if active(rec) and not renew:
+        return rec
     now = int(time.time())
     current = until_of(rec) or 0
     rec["status"] = "approved"
     rec["until"] = max(now, current) + days * 86400
     rec["approved_at"] = store.now_iso()
     rec["granted_days"] = days
+    if request_id:
+        rec["last_grant_msg"] = int(request_id)
     records[cid] = rec
     _save(records)
     return rec
@@ -212,7 +224,7 @@ def set_status(chat_id, new_status: str) -> dict | None:
         _save(records)
         return rec
     if new_status == "approved":
-        return grant(cid, GRANT_DAYS)
+        return grant(cid, GRANT_DAYS, renew=False)
     if new_status == "blocked" and rec.get("status") != "blocked":
         rec["status_before_block"] = rec.get("status") or "pending"
     rec["status"] = new_status
