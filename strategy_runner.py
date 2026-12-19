@@ -181,9 +181,9 @@ def run_once(send: bool = True) -> dict:
         out["errors"] = errors
         cache: dict = {}
         for book_id in stratbooks.BOOK_IDS:
-            cfg = stratbooks.BOOKS[book_id]
+            cfg = stratbooks.BOOK[book_id]
             book = stratbooks.load(book_id)
-            book_errors: list[str] = []
+            book_errors = []
             events: list[dict] = []
 
             by_symbol = {
