@@ -143,69 +143,134 @@ def _candidates(book_id: str, candles: dict, now_ts: int, cache: dict | None = N
             sig, _diag = strategies.alaa_advanced_signal(data)
             if cache is not None:
                 cache["alaa"] = (sig, _diag)
-          if sig and _fresh(sig, 60, now_ts) and strategies.rZ\Ú×ØØ\ÛÚÊÚYÊN‚ˆÝ]˜\[™
+        if sig and _fresh(sig, 60, now_ts) and strategies.risk_cap_ok(sig):
+            out.append(("XAUUSD", sig))
+    return out
 
-–UUTÑ‹ÚYÊJBˆ™]\›ˆÝ]‚‚™YˆÛ™]×Ø˜\Š›ÛÚÎˆXÝ›ÛÚ×ÚYˆÝ‹Þ[X›ÛˆÝ‹Ø[™\ÎˆXÝ
-HOˆ›ÛÛ‚ˆˆˆ•YHÚ[ˆH›ÛÚÉÜÈÝÛˆ[\˜[\ÈHÛÜÙY˜\ˆ]\È›ÝÙY[ˆY]ˆˆˆ‚ˆ[\˜[HÝ˜]›ÛÚÜË“ÓÒÔÖØ›ÛÚ×ÚYVÈš[\˜[—Bˆ›ÝÜÈH
-Ø[™\Ë™Ù]
-Þ[X›Û
-HÜˆßJK™Ù]
-[\˜[
-HÜˆ×BˆYˆ›Ý›ÝÜÎ‚ˆ™]\›ˆ˜[ÙBˆ\ÝÝÈH[
-›ÝÜÖËLWVÈÈ—JBˆÙY[ˆH
-›ÛÚË™Ù]
-›\ÝØ˜\œÈŠHÜˆßJK™Ù]
-Þ[X›Û
-Bˆ™]\›ˆÙY[ˆOH\ÝÝÂ‚‚™YˆÛX\š×Ø˜\Š›ÛÚÎˆXÝ›ÛÚ×ÚYˆÝ‹Þ[X›ÛˆÝ‹Ø[™\ÎˆXÝ
-HOˆ›Û™N‚ˆ[\˜[HÝ˜]›ÛÚÜË“ÓÒÔÖØ›ÛÚ×ÚYVÈš[\˜[—Bˆ›ÝÜÈH
-Ø[™\Ë™Ù]
-Þ[X›Û
-HÜˆßJK™Ù]
-[\˜[
-HÜˆ×BˆYˆ›ÝÜÎ‚ˆ›ÛÚËœÙ]Y˜][
-›\ÝØ˜\œÈ‹ßJVÜÞ[X›ÛHH[
-›ÝÜÖËLWVÈÈ—JB‚‚™Yˆ[—ÛÛ˜ÙJÙ[™ˆ›ÛÛHYJHOˆXÝ‚ˆÚ]Ô•S—ÓÐÒÎ‚ˆYˆÝÜ™KšÝ—ÙÙ]
-›XZ[[˜[˜ÙHŠN‚ˆ™]\›ˆÂˆœØØ[—Ø]ŽˆÝÜ™K››Ý×Ú\ÛÊ
-Kˆ˜›ÛÚÜÈŽˆßKˆ™\œ›ÜœÈŽˆ×KˆœÚÚ\YŽˆ›XZ[[˜[˜ÙH‹ˆBˆ›Ý×ÝÈH[
-[YK[YJ
-JBˆÝ]ˆXÝHÈœØØ[—Ø]ŽˆÝÜ™K››Ý×Ú\ÛÊ
-K˜›ÛÚÜÈŽˆßK™\œ›ÜœÈŽˆ×_BˆØ[™\Ë\œ›ÜœÈH™]ÚØ[
-›Ý×ÝÊBˆÝ]È™\œ›ÜœÈ—HH\œ›ÜœÂˆØXÚNˆXÝHßBˆ›Üˆ›ÛÚ×ÚY[ˆÝ˜]›ÛÚÜË“ÓÒ×ÒQÎ‚ˆÙ™ÈHÝ˜]›ÛÚÜË“ÓÒÔÖØ›ÛÚ×ÚYBˆ›ÛÚÈHÝ˜]›ÛÚÜË›ØY
-›ÛÚ×ÚY
-Bˆ›ÛÚ×Ù\œ›ÜœÈH×Bˆ]™[Îˆ\ÝÙXÝHH×B‚ˆžWÜÞ[X›ÛHÂˆÎˆ
-Ø[™\Ë™Ù]
-ÊHÜˆßJK™Ù]
-Ù™ÖÈš[\˜[—JHÜˆ×H›ÜˆÈ[ˆÙ™ÖÈœÞ[X›ÛÈ—BˆBˆ]™[Ë™^[™
-Ý˜]›ÛÚÜË˜Y˜[˜ÙJ›ÛÚË›ÛÚ×ÚYžWÜÞ[X›Û
-JB‚ˆZÙHH×Bˆ›ÜˆÞ[X›Û[ˆÙ™ÖÈœÞ[X›ÛÈ—N‚ˆ›ÝÜÈH
-Ø[™\Ë™Ù]
-Þ[X›Û
-HÜˆßJK™Ù]
-Ù™ÖÈš[\˜[—JHÜˆ×BˆYˆ›Ý›ÝÜÎ‚ˆÛÛ[YBˆYˆ›ÛÚ×ÚYOHSPWÐQˆˆ[™›ÝÛ™]×Ø˜\Š›ÛÚË›ÛÚ×ÚYÞ[X›ÛØ[™\ÊN‚ˆÛÛ[YBˆZÙK˜\[™
-Þ[X›Û
-BˆYˆZÙN‚ˆ›ÜˆÞ[X›ÛÚYÈ[ˆØØ[™Y]\Ê›ÛÚ×ÚYØ[™\Ë›Ý×ÝËØXÚJN‚ˆYˆÞ[X›Û›Ý[ˆZÙN‚ˆÛÛ[YBˆ]ˆHÝ˜]›ÛÚÜË˜Ü™X]WÜÚYÛ˜[
-›ÛÚË›ÛÚ×ÚYÚYËÞ[X›Û
-BˆYˆ]Ž‚ˆ]™[Ë˜\[™
-]ŠBˆ›ÜˆÞ[X›Û[ˆÙ™ÖÈœÞ[X›ÛÈ—N‚ˆÛX\š×Ø˜\Š›ÛÚË›ÛÚ×ÚYÞ[X›ÛØ[™\ÊB‚ˆÜ[™YHˆÛÜÙYHˆ›Üˆ]ˆ[ˆ]™[Î‚ˆ˜YHH]–È˜YH—BˆYˆ]–È\H—HOH›Ü[ˆŽ‚ˆÜ[™Y
-ÏHBˆ›ÝÜ×Û›ÝÈH
-ˆ
-Ø[™\Ë™Ù]
-˜YVÈœÞ[X›Û—JHÜˆßJK™Ù]
-Ù™ÖÈš[\˜[—JHÜˆ×Bˆ
-Bˆ›Ý×ÜšXÙHH›Ø]
-›ÝÜ×Û›ÝÖËLWVÈ˜ÛÜÙH—JHYˆ›ÝÜ×Û›ÝÈ[ÙH›Ø]
-˜YVÈ™[žH—JBˆÚË]Z[HÜ›Û[Ë›Ü[—ÜÚYÛ˜[
-ˆ›ÛÚ×ÚYˆ˜YKˆÝ˜]YÞWÛY\ÜØYÙ\ËœÝ˜]YÞWÛÜ[—ÛY\ÜØYÙJˆ›ÛÚ×ÚY˜YK›Ý×ÜšXÙO[›Ý×ÜšXÙBˆ
-KˆÙ[™\Ù[™ˆ
-Bˆ˜YVÈ˜[\ÛÜ[ˆ—HH]Z[ˆ[Yˆ]–È\H—H[ˆ
-H‹ˆŠN‚ˆ]™[HHYˆ]–È\H—HOHHˆ[ÙH‚ˆÚË]Z[HÜ›Û[Ë\]WÜÚYÛ˜[
-ˆ›ÛÚ×ÚYˆ˜YKˆˆÛ]™[H‹ˆÝ˜]YÞWÛY\ÜØYÙ\ËœÝ˜]YÞWÝÛY\ÜØYÙJ›ÛÚ×ÚY˜YK]™[
-KˆÙ[™\Ù[™ˆ
-Bˆ˜YVÙˆ˜[\ÝÛ]™[H—HH]Z[ˆ[Yˆ]–È\H—HOH˜ÛÜÙHŽ‚ˆÛÜÙY
-ÏHBˆÝ[[X\žHHÝ˜]›ÛÚÜËœÝ]Ê›ÛÚÊBˆÚË]Z[HÜ›Û[Ë\]WÜÚYÛ˜[
-ˆ›ÛÚ×ÚYˆ˜YKˆ˜ÛÜÙH‹ˆÝ˜]YÞWÛY\ÜØYÙ\ËœÝ˜]YÞWØÛÜÙWÛY\ÜØYÙJ›ÛÚ×ÚY˜YKÝ[[X\žJKˆÙ[™\Ù[™ˆ
-Bˆ˜YVÈ˜[\ØÛÜÙH—HH]Z[‚ˆ›ÛÚÖÈ›\ÝÜØØ[ˆ—HHÝ]ÈœØØ[—Ø]—Bˆ›ÛÚ×Ù\œ›ÜœË™^[™
-\œ›ÜœÊBˆYˆ›ÛÚ×ÚYOHSPWÐQˆŽ‚ˆ]HHÂˆŽˆÝÚ[™ÝÊØ[™\Ë–UUTÑ‹‹Ý˜]YÚY\Ë“‘QQÝ—JBˆ›Üˆˆ[ˆÝ˜]YÚY\Ë•”ÂˆBˆYˆ˜[XHˆ[ˆØXÚN‚ˆÜÚYËXYÈHØXÚVÈ˜[XH—Bˆ[ÙN‚ˆÜÚYËXYÈHÝ˜]YÚY\Ë˜[XWØY˜[˜ÙYÜÚYÛ˜[
-]JBˆØXÚVÈ˜[XH—HH
-ÜÚYËXYÊBˆ›ÛÚÖÈ™XYÈ—HHXYÂˆ›ÛÚÖÈ›\ÝÙ\œ›Üˆ—HHŽÈ‹š›Ú[Š›ÛÚ×Ù\œ›ÜœÊHÜˆ›Û™BˆÝ˜]›ÛÚÜËœØ]™J›ÛÚÊBˆÝ]È˜›ÛÚÜÈ—VØ›ÛÚ×ÚYHHÂˆ˜˜[[˜ÙHŽˆ›Ø]
-›ÛÚÖÈ˜˜[[˜ÙH—JKˆ›Ü[ˆŽˆ[ŠÝ˜]›ÛÚÜË›Ü[—Ý˜Y\Ê›ÛÚÊJKˆœ[™[™ÈŽˆ[ŠÝ˜]›ÛÚÜËœ[™[™×ÛÜ™\œÊ›ÛÚÊJKˆ›Ü[™YŽˆÜ[™Yˆ˜ÛÜÙYŽˆÛÜÙYˆ™\œ›ÜˆŽˆ›ÛÚÖÈ›\ÝÙ\œ›Üˆ—KˆBˆ™]\›ˆÝ]
+
+def _new_bar(book: dict, book_id: str, symbol: str, candles: dict) -> bool:
+    """True when the book's own interval has a closed bar it has not seen yet."""
+    interval = stratbooks.BOOKS[book_id]["interval"]
+    rows = (candles.get(symbol) or {}).get(interval) or []
+    if not rows:
+        return False
+    last_ts = int(rows[-1]["ts"])
+    seen = (book.get("last_bars") or {}).get(symbol)
+    return seen != last_ts
+
+
+def _mark_bar(book: dict, book_id: str, symbol: str, candles: dict) -> None:
+    interval = stratbooks.BOOKS[book_id]["interval"]
+    rows = (candles.get(symbol) or {}).get(interval) or []
+    if rows:
+        book.setdefault("last_bars", {})[symbol] = int(rows[-1]["ts"])
+
+
+def run_once(send: bool = True) -> dict:
+    with _RUN_LOCK:
+        if store.kv_get("maintenance"):
+            return {
+                "scan_at": store.now_iso(),
+                "books": {},
+                "errors": [],
+                "skipped": "maintenance",
+            }
+        now_ts = int(time.time())
+        out: dict = {"scan_at": store.now_iso(), "books": {}, "errors": []}
+        candles, errors = fetch_all(now_ts)
+        out["errors"] = errors
+        cache: dict = {}
+        for book_id in stratbooks.BOOK_IDS:
+            cfg = stratbooks.BOOKS[book_id]
+            book = stratbooks.load(book_id)
+            book_errors = []
+            events: list[dict] = []
+
+            by_symbol = {
+                s: (candles.get(s) or {}).get(cfg["interval"]) or [] for s in cfg["symbols"]
+            }
+            events.extend(stratbooks.advance(book, book_id, by_symbol))
+
+            take = []
+            for symbol in cfg["symbols"]:
+                rows = (candles.get(symbol) or {}).get(cfg["interval"]) or []
+                if not rows:
+                    continue
+                if book_id != "ALAA_ADV" and not _new_bar(book, book_id, symbol, candles):
+                    continue
+                take.append(symbol)
+            if take:
+                for symbol, sig in _candidates(book_id, candles, now_ts, cache):
+                    if symbol not in take:
+                        continue
+                    ev = stratbooks.create_signal(book, book_id, sig, symbol)
+                    if ev:
+                        events.append(ev)
+            for symbol in cfg["symbols"]:
+                _mark_bar(book, book_id, symbol, candles)
+
+            opened = 0
+            closed = 0
+            for ev in events:
+                trade = ev["trade"]
+                if ev["type"] == "open":
+                    opened += 1
+                    rows_now = (
+                        (candles.get(trade["symbol"]) or {}).get(cfg["interval"]) or []
+                    )
+                    now_price = float(rows_now[-1]["close"]) if rows_now else float(trade["entry"])
+                    ok, detail = portfolio.open_signal(
+                        book_id,
+                        trade,
+                        strategy_messages.strategy_open_message(
+                            book_id, trade, now_price=now_price
+                        ),
+                        send=send,
+                    )
+                    trade["alert_open"] = detail
+                elif ev["type"] in ("tp1", "tp2"):
+                    level = 1 if ev["type"] == "tp1" else 2
+                    ok, detail = portfolio.update_signal(
+                        book_id,
+                        trade,
+                        f"tp{level}",
+                        strategy_messages.strategy_tp_message(book_id, trade, level),
+                        send=send,
+                    )
+                    trade[f"alert_tp{level}"] = detail
+                elif ev["type"] == "close":
+                    closed += 1
+                    summary = stratbooks.stats(book)
+                    ok, detail = portfolio.update_signal(
+                        book_id,
+                        trade,
+                        "close",
+                        strategy_messages.strategy_close_message(book_id, trade, summary),
+                        send=send,
+                    )
+                    trade["alert_close"] = detail
+
+            book["last_scan"] = out["scan_at"]
+            book_errors.extend(errors)
+            if book_id == "ALAA_ADV":
+                data = {
+                    tf: _window(candles, "XAUUSD", tf, strategies.NEED[tf])
+                    for tf in strategies.TFS
+                }
+                if "alaa" in cache:
+                    _sig, diag = cache["alaa"]
+                else:
+                    _sig, diag = strategies.alaa_advanced_signal(data)
+                    cache["alaa"] = (_sig, diag)
+                book["diag"] = diag
+            book["last_error"] = "; ".join(book_errors) or None
+            stratbooks.save(book)
+            out["books"][book_id] = {
+                "balance": float(book["balance"]),
+                "open": len(stratbooks.open_trades(book)),
+                "pending": len(stratbooks.pending_orders(book)),
+                "opened": opened,
+                "closed": closed,
+                "error": book["last_error"],
+            }
+        return out
