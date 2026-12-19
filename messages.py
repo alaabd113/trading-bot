@@ -44,9 +44,9 @@ CODES = {
 
 DECIMALS = {"USDJPY": 3, "GBPUSD": 5, "BTCUSD": 1, "US100": 1, "XAUUSD": 2}
 
-TREND = {"up": "صاعد ⬆️", "down": "هابط ⬇️", "range": "عرضي ➡️"}
+TREND = {"up": "صاعد", "down": "هابط", "range": "عرضي"}
 
-SIDE = {"buy": "⬆️ شراء", "sell": "⬇️ بيع"}
+SIDE = {"buy": "شراء", "sell": "بيع"}
 
 SPARK = "▁▂▃▅▇"
 
@@ -223,6 +223,25 @@ def menu_keyboard() -> list[list[dict]]:
             {"text": "⚙️ الحالة", "callback_data": "menu:status"},
         ],
     ]
+
+
+def admin_menu_keyboard() -> list[list[dict]]:
+    """The owner's menu: the normal buttons plus the admin-only row(s)."""
+    rows = list(menu_keyboard())
+    rows.append(
+        [
+            {"text": "👥 المستخدمون", "callback_data": "adm:users"},
+            {"text": "📡 السوق", "callback_data": "adm:market"},
+        ]
+    )
+    rows.append(
+        [
+            {"text": "🧪 محاكاة", "callback_data": "adm:sim"},
+            {"text": "🛠️ الصيانة", "callback_data": "adm:maint"},
+            {"text": "📢 بث", "callback_data": "adm:broadcast"},
+        ]
+    )
+    return rows
 
 
 def signal_keyboard(key: str) -> list[list[dict]]:
@@ -642,7 +661,7 @@ def status_message(snapshot: dict) -> str:
     age_text = f"{code(int(age) // 60)} دقيقة" if age else "—"
     fields = [
         f"المزوّد: {code(snapshot.get('provider') or '—')}",
-        f"تلغرام: {'متصل ✅' if snapshot.get('telegram_configured') else 'غير مربوط ❌'}",
+        f"تلغرام: {'متصل' if snapshot.get('telegram_configured') else 'غير مربوط'}",
         f"آخر فحص: {code(stamp(snapshot.get('last_scan')))} برلين",
         f"دورات الفحص: {code(loop.get('scans', 0))}",
         f"عمر آخر شمعة: {age_text}",
@@ -658,7 +677,9 @@ def status_message(snapshot: dict) -> str:
 # --------------------------------------------------------------------------- market read
 
 READ_TF_AR = {"4h": "4س", "1h": "1س", "15m": "15د"}
-READ_TREND = {"up": "صاعد ⬆️", "down": "هابط ⬇️", "range": "عرضي ➡️", None: "—"}
+READ_TREND = {"up": "صاعد", "down": "هابط", "range": "عرضي", None: "—"}
+
+PAIR_ORDER = ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100")
 
 
 def pct_bar(value: int) -> str:
@@ -667,84 +688,120 @@ def pct_bar(value: int) -> str:
 
 
 def market_keyboard() -> list[list[dict]]:
-    return [
-        [
-            {"text": "XAUUSD", "callback_data": "mkt:XAUUSD"},
-            {"text": "BTCUSD", "callback_data": "mkt:BTCUSD"},
-            {"text": "USDJPY", "callback_data": "mkt:USDJPY"},
-        ],
-        [
-            {"text": "GBPUSD", "callback_data": "mkt:GBPUSD"},
-            {"text": "US100", "callback_data": "mkt:US100"},
-        ],
-        [{"text": "🌐 كل الأزواج", "callback_data": "mkt:ALL"}],
-    ]
+    """Pairs in the fixed order, three per row, then the all-pairs button."""
+    rows: list[list[dict]] = []
+    for i in range(0, len(PAIR_ORDER), 3):
+        rows.append(
+            [
+                {"text": sym, "callback_data": f"mkt:{sym}"}
+                for sym in PAIR_ORDER[i : i + 3]
+            ]
+        )
+    rows.append([{"text": "🌐 كل الأزواج", "callback_data": "mkt:ALL"}])
+    return rows
 
 
 def _read_trends_line(pair: dict) -> str:
-    parts = []
+    """One timeframe per line, short label on the left, no emoji."""
+    out = []
     for tf in ("4h", "1h", "15m"):
         label = READ_TF_AR[tf]
-        word = READ_TREND.get((pair.get("trends") or {}).get(tf))
-        parts.append(f"{iso(label)} {word}")
-    return " · ".join(parts)
+        word = READ_TREND.get((pair.get("trends") or {}).get(tf), "—")
+        out.append(f"{iso(label)}: {word}")
+    return "\n".join(out)
+
+
+def _pct(value) -> str:
+    return format(float(value or 0), ".1f") + "%"
+
+
+def _market_state(pair: dict) -> tuple[str, str]:
+    """A short status paragraph and the waiting plan, from the pair's own numbers."""
+    above = bool(pair.get("above_ema200"))
+    pos = float(pair.get("range_pos") or 0.5)
+    side = (
+        f"السعر فوق {code('EMA200')}"
+        if above
+        else f"السعر تحت {code('EMA200')}"
+    )
+    if pos >= 0.75:
+        state = f"{side}، وقريب من المقاومة. شراء القمة دون تصحيح قد يحمل مخاطرة ارتداد."
+        advice = f"انتظر إغلاق {iso('15د')} فوق المقاومة أو ارتداداً من الدعم."
+    elif pos <= 0.25:
+        state = f"{side}، وقريب من الدعم. البيع عند القاع دون تأكيد قد يحمل مخاطرة ارتداد."
+        advice = f"انتظر شمعة تأكيد صاعدة على {iso('15د')} قبل الدخول."
+    else:
+        state = f"{side}، والسعر وسط النطاق بين الدعم والمقاومة. لا حسم للاتجاه بعد."
+        advice = f"انتظر تأكيد الاتجاه على {iso('15د')}."
+    return state, advice
+
+
+DISCLAIMER = "<i>توافق الشموع؛ ليس احتمال ربح · ورقي فقط؛ النتائج غير مضمونة</i>"
+
+
+def pair_market_blocks(p: dict, provider: str, stamp_text: str) -> list[str]:
+    """One pair's read as separate blocks: icon heading, then the value below."""
+    symbol = p["symbol"]
+    bull = p.get("bullish_pct") or 0
+    bear = p.get("bearish_pct")
+    if bear is None:
+        bear = 100 - float(bull)
+    state, advice = _market_state(p)
+    dist = float(p.get("ema200_dist_pct") or 0.0)
+    sign = "+" if dist >= 0 else ""
+    ema_state = "فوق المتوسط" if p.get("above_ema200") else "تحت المتوسط"
+    return [
+        f"📊 <b>قراءة السوق — {name(symbol)}</b>",
+        f"💹 <b>السعر</b>\n{price(p['price'], symbol)}",
+        f"🧭 <b>الاتجاه</b>\n{_read_trends_line(p)}",
+        f"📈 <b>{code('EMA200')}</b>\n{ema_state} ({iso(sign + format(dist, '.2f') + '%')})",
+        (
+            f"🎯 <b>الدعم والمقاومة</b>\n"
+            f"الدعم: {price(p['support'], symbol)}\n"
+            f"المقاومة: {price(p['resistance'], symbol)}"
+        ),
+        (
+            f"⚖️ <b>ميزان السيناريو</b>\n"
+            f"صعود {iso(pct_bar(bull))} {iso(_pct(bull))}\n"
+            f"هبوط {iso(pct_bar(bear))} {iso(_pct(bear))}"
+        ),
+        f"📝 <b>وضع السوق</b>\n{state}",
+        f"⏳ <b>الخطة</b>\n{advice}",
+        f"📡 <b>المصدر</b>\n{code(provider)} · {code(stamp_text)} برلين",
+    ]
+
+
+def all_pairs_blocks(pairs: dict, provider: str, stamp_text: str) -> list[str]:
+    """A compact table of every pair, always in the fixed order."""
+    blocks = ["🌐 <b>قراءة السوق — كل الأزواج</b>"]
+    rows = ["<b>الأصل · السعر · الاتجاه · السيناريو</b>"]
+    for sym in PAIR_ORDER:
+        p = pairs.get(sym)
+        if not p:
+            continue
+        trend = READ_TREND.get((p.get("trends") or {}).get("1h"), "—")
+        rows.append(
+            f"• {name(sym)} — {price(p['price'], sym)} · {trend} · "
+            f"صاعد {iso(_pct(p.get('bullish_pct')))}"
+        )
+    if len(rows) == 1:
+        blocks.append("⚠️ لا بيانات متاحة الآن")
+    else:
+        blocks.append("\n".join(rows))
+    blocks.append(f"📡 <b>المصدر</b>\n{code(provider)} · {code(stamp_text)} برلين")
+    return blocks
 
 
 def market_read_message(data: dict, pair: str | None = None) -> str:
     provider = data.get("provider") or "—"
-    stamp = hhmm(data.get("at"))
+    stamp_text = hhmm(data.get("at"))
     pairs = data.get("pairs") or {}
     if pair and pair in pairs:
-        p = pairs[pair]
-        symbol = p["symbol"]
-        above = bool(p.get("above_ema200"))
-        dist = float(p.get("ema200_dist_pct") or 0.0)
-        sign = "+" if dist >= 0 else ""
-        ema_line = (
-            f"فوقه ({iso(sign + format(dist, '.2f') + '%')})"
-            if above
-            else f"تحته ({iso(format(dist, '.2f') + '%')})"
-        )
-        pos = float(p.get("range_pos") or 0.5)
-        if pos >= 0.75:
-            state = "قريب من المقاومة — المتابعة تحتاج كسراً مؤكداً أو ارتداداً"
-            advice = f"انتظر إغلاق {iso('15د')} فوق المقاومة أو ارتداداً من الدعم"
-        elif pos <= 0.25:
-            state = "قريب من الدعم — المتابعة تحتاج تأكيد ارتداد"
-            advice = f"انتظر شمعة تأكيد صاعدة على {iso('15د')} قبل الدخول"
-        else:
-            state = "وسط النطاق بين الدعم والمقاومة"
-            advice = f"انتظر تأكيد الاتجاه على {iso('15د')}"
-        lines = [
-            f"✅ السعر : {price(p['price'], symbol)}",
-            f"✅ الاتجاه : {_read_trends_line(p)}",
-            f"✅ {code('EMA200')} : {ema_line}",
-            f"✅ الدعم : {price(p['support'], symbol)}",
-            f"✅ المقاومة : {price(p['resistance'], symbol)}",
-            f"✅ السيناريو : صاعد {iso(str(p['bullish_pct']) + '%')} {iso(pct_bar(p['bullish_pct']))} · هابط {iso(str(p['bearish_pct']) + '%')}",
-            f"📝 الوضع : {state}",
-            f"⏳ الانتظار : {advice}",
-            f"✅ المصدر : {code(provider)} · {code(stamp)} برلين",
-        ]
-        return notice(
-            f"📊 قراءة السوق |{iso(symbol)}|",
-            lines,
-            f"توافق الشموع؛ ليس احتمال ربح · ورقي فقط؛ النتائج غير مضمونة",
-        )
-    lines = []
-    if pairs:
-        for sym in ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100"):
-            p = pairs.get(sym)
-            if not p:
-                continue
-            lines.append(
-                f"✅ {code(sym)} : {code(price_text(p['price'], sym))} · {_read_trends_line(p)} · صاعد {iso(str(p['bullish_pct']) + '%')}"
-            )
-    if not lines:
-        lines = ["⚠️ لا بيانات متاحة الآن"]
-    lines.append(f"✅ المصدر : {code(provider)} · {code(stamp)} برلين")
-    return notice(
-        "📊 قراءة السوق |كل الأزواج|",
-        lines,
-        "توافق الشموع؛ ليس احتمال ربح · ورقي فقط؛ النتائج غير مضمونة",
+        blocks = pair_market_blocks(pairs[pair], provider, stamp_text)
+        return "\n\n".join(blocks) + f"\n\n{DISCLAIMER}"
+    blocks = all_pairs_blocks(pairs, provider, stamp_text)
+    note = (
+        f"<i>الاتجاه على {iso('1س')} · توافق الشموع؛ ليس احتمال ربح · ورقي فقط؛ "
+        "النتائج غير مضمونة</i>"
     )
+    return "\n\n".join(blocks) + f"\n\n{note}"
