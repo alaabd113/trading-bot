@@ -234,11 +234,19 @@ def action_scan(chat_id=None) -> str:
 
 
 def action_market(chat_id=None, symbol: str | None = None) -> str:
-    data = runner.market_read(symbol=symbol if symbol and symbol != "ALL" else None)
-    pair = symbol if symbol and symbol != "ALL" else None
+    """A pair button opens that pair's read; السوق / /market opens the H1 digest."""
+    if symbol and symbol != "ALL":
+        data = runner.market_read(symbol=symbol)
+        telegram.send(
+            messages.market_read_message(data, symbol),
+            keyboard=messages.market_keyboard(),
+            chat_id=chat_id,
+        )
+        return "market"
+    data = runner.market_read()
     telegram.send(
-        messages.market_read_message(data, pair),
-        keyboard=messages.market_keyboard(),
+        messages.market_read_message(data, None),
+        keyboard=messages.market_keyboard(include_all=False),
         chat_id=chat_id,
     )
     return "market"
@@ -852,11 +860,13 @@ def handle_message(message: dict) -> str:
             return "blocked_user"
         if first and users.admin_id():
             name = _safe(" ".join(str(rec.get("name") or "").split())[:24] or "-")
+            uname = str(rec.get("username") or "").strip().lstrip("@")
+            user_line = f"اليوزر: {messages.iso('@' + uname)}" if uname else "اليوزر: —"
             telegram.send(
                 messages.block(
                     "👤 <b>طلب اشتراك جديد</b>",
-                    [f"الاسم: {name}", f"المعرّف: {messages.code(chat_id)}"],
-                    "<i>فعّله 30 يوم أو احظره من الأزرار</i>",
+                    [f"الاسم: {name}", user_line, f"الآي دي: {messages.code(chat_id)}"],
+                    f"<i>فعّله {messages.iso('30')} يوم أو احظره من الأزرار</i>",
                 ),
                 keyboard=[
                     [
