@@ -655,12 +655,15 @@ def scan_message(result: dict) -> str:
         new = len(result.get("signals") or [])
     closed = len(result.get("closed") or [])
     errors = result.get("errors") or []
+    skipped = int(result.get("skipped_target") or 0)
     fields = [
         f"الوقت: {code(stamp(result.get('scan_at')))} برلين",
         f"المزوّد: {code(result.get('provider') or '—')}",
         f"إشارات جديدة: {code(new)}",
         f"صفقات مغلقة: {code(closed)}",
     ]
+    if skipped:
+        fields.append(f"أُهملت (السعر عند الهدف): {code(skipped)}")
     for sig in result.get("signals") or []:
         symbol = sig["symbol"]
         fields.append(
@@ -708,7 +711,7 @@ def pct_bar(value: int) -> str:
     return "▰" * filled + "▱" * (10 - filled)
 
 
-def market_keyboard() -> list[list[dict]]:
+def market_keyboard(include_all: bool = True) -> list[list[dict]]:
     """Pairs in the fixed order, three per row, then the all-pairs button."""
     rows: list[list[dict]] = []
     for i in range(0, len(PAIR_ORDER), 3):
@@ -718,7 +721,8 @@ def market_keyboard() -> list[list[dict]]:
                 for sym in PAIR_ORDER[i : i + 3]
             ]
         )
-    rows.append([{"text": "🌐 كل الأزواج", "callback_data": "mkt:ALL"}])
+    if include_all:
+        rows.append([{"text": "🌐 كل الأزواج", "callback_data": "mkt:ALL"}])
     return rows
 
 
@@ -827,6 +831,34 @@ def all_pairs_blocks(pairs: dict, provider: str, stamp_text: str) -> list[str]:
     return lines
 
 
+def market_digest_from_read(data: dict) -> str:
+    """The H1 digest rebuilt from a market_read() result (the same read_pair data).
+
+    One block per pair in the fixed order: the pair, then a labelled line for
+    the 1h trend, price, nearest support and nearest resistance, then the H1
+    summary counts and the Berlin stamp in the closing line.
+    """
+    pairs = data.get("pairs") or {}
+    rows: list[dict] = []
+    for symbol in PAIR_ORDER:
+        p = pairs.get(symbol)
+        if not p:
+            continue
+        trends = p.get("trends") or {}
+        trend = trends.get("1h") or trends.get("15m") or trends.get("4h") or "range"
+        rows.append(
+            {
+                "symbol": symbol,
+                "trend": trend,
+                "price": p.get("price"),
+                "support": p.get("support"),
+                "resistance": p.get("resistance"),
+                "at": p.get("at") or data.get("at"),
+            }
+        )
+    return market_digest(rows)
+
+
 def market_read_message(data: dict, pair: str | None = None) -> str:
     provider = data.get("provider") or "—"
     stamp_text = hhmm(data.get("at"))
@@ -834,12 +866,7 @@ def market_read_message(data: dict, pair: str | None = None) -> str:
     if pair and pair in pairs:
         blocks = pair_market_blocks(pairs[pair], provider, stamp_text)
         return "\n\n".join(blocks) + f"\n\n{DISCLAIMER}"
-    lines = all_pairs_blocks(pairs, provider, stamp_text)
-    return notice(
-        "📊 قراءة السوق |كل الأزواج|",
-        lines,
-        "توافق الشموع؛ ليس احتمال ربح · ورقي فقط؛ النتائج غير مضمونة",
-    )
+    return market_digest_from_read(data)
 
 
 # --------------------------------------------------------------------------- subscription, performance, monitoring
