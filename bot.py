@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from html import escape
 
 import messages
@@ -81,6 +82,8 @@ ADMIN_COMMANDS = (
     "/grant",
     "/health",
     "/users",
+    "/name",
+    "/اسم",
     "/approve",
     "/block",
     "/unblock",
@@ -372,10 +375,36 @@ def _admin_only(chat_id=None) -> str:
     return "admin_only"
 
 
+def performance_members() -> list[dict]:
+    """Active subscribers with their admin name and club wallet, for /performance."""
+    out: list[dict] = []
+    admin = users.admin_id()
+    for cid in users.approved_ids():
+        if str(cid) == str(admin):
+            continue
+        rec = users.get(cid) or {}
+        if rec.get("sim"):
+            continue
+        st = portfolio.stats(cid)
+        out.append(
+            {
+                "id": str(cid),
+                "label": users.label_of(rec) or "-",
+                "balance": st["balance"],
+                "closed": st["closed"],
+                "wins": st["wins"],
+            }
+        )
+    return out
+
+
 def action_performance(chat_id=None) -> str:
     if not users.is_admin(chat_id):
         return _admin_only(chat_id)
     telegram.send(messages.performance_message(performance_books()), chat_id=chat_id)
+    members = performance_members()
+    if members:
+        telegram.send(members_message(members), chat_id=chat_id)
     return "performance"
 
 
@@ -461,6 +490,120 @@ def _safe(text) -> str:
     return escape(raw)
 
 
+def _safe_text(value, limit: int = 40) -> str:
+    """A person's own text: trimmed, HTML-escaped, Latin tokens isolated."""
+    raw = " ".join(str(value or "").split()).strip()[:limit]
+    if not raw:
+        return raw
+    if any(ch.isascii() and ch.isalnum() for ch in raw):
+        return messages.iso(raw)
+    return escape(raw)
+
+
+def new_request_message(rec: dict) -> str:
+    """Admin notice for a new /start: who asks, their handle and id."""
+    rec = rec or {}
+    cid = str(rec.get("id") or "")
+    tg_name = " ".join(str(rec.get("name") or "").split())[:24]
+    label = " ".join(str(rec.get("label") or "").split())[:24]
+    shown = _safe_text(label or tg_name, 24) or "-"
+    fields = [f"الاسم: {shown}"]
+    if label and tg_name and label != tg_name:
+        fields.append(f"بالتليغرام: {_safe_text(tg_name, 24)}")
+    note = " ".join(str(rec.get("note") or "").split())[:60]
+    if note:
+        fields.append(f"ملاحظة: {_safe_text(note, 60)}")
+    uname = str(rec.get("username") or "").strip().lstrip("@")
+    fields.append(f"اليوزر: {messages.iso('@' + uname)}" if uname else "اليوزر: —")
+    fields.append(f"الآي دي: {messages.code(cid)}")
+    return messages.block(
+        "👤 <b>طلب اشتراك جديد</b>",
+        fields,
+        f"<i>فعّله {messages.iso('30')} يوم أو احظره من الأزرار</i>",
+    )
+
+
+def name_prompt_message(target, current: str | None = None) -> str:
+    """Ask the admin for the name of one user (after the name button)."""
+    fields = [f"المستخدم: {messages.code(target)}"]
+    if current:
+        fields.append(f"الاسم الحالي: {_safe_text(current, 40)}")
+    fields.append("أرسل الاسم الجديد في رسالة واحدة")
+    fields.append(f"مع ملاحظة اختيارية: {messages.code('الاسم | ملاحظة')}")
+    return messages.block(
+        "✏️ <b>اسم المستخدم</b>",
+        fields,
+        f"<i>للإلغاء {messages.code('/cancel')}</i>",
+    )
+
+
+def named_message(rec: dict, cleared: bool = False) -> str:
+    """Confirmation after /name or the name button."""
+    rec = rec or {}
+    cid = str(rec.get("id") or "")
+    label = " ".join(str(rec.get("label") or "").split())
+    fields = [f"المستخدم: {messages.code(cid)}"]
+    if cleared or not label:
+        fields.append("الاسم: رجع اسم التليغرام")
+    else:
+        fields.append(f"الاسم: {_safe_text(label, 40)}")
+    note = " ".join(str(rec.get("note") or "").split())
+    if note:
+        fields.append(f"ملاحظة: {_safe_text(note, 60)}")
+    return messages.block(
+        "✅ <b>تم حفظ الاسم</b>",
+        fields,
+        "<i>يظهر بجانب المعرّف في قائمة المستخدمين</i>",
+    )
+
+
+def name_usage_message() -> str:
+    """How to use /name."""
+    return messages.block(
+        "⚠️ <b>أمر الاسم</b>",
+        [
+            f"الاستخدام: {messages.code('/name ID الاسم')}",
+            f"مع ملاحظة اختيارية: {messages.code('/name ID الاسم | ملاحظة')}",
+            "أو اضغط زر الاسم في قائمة المستخدمين ثم أرسل الاسم",
+        ],
+        f"<i>مثال: {messages.code('/name 123456789 أبو علي')}</i>",
+    )
+
+
+def name_not_found_message(target) -> str:
+    return messages.block(
+        "⚠️ <b>المستخدم غير موجود</b>",
+        [f"المعرّف: {messages.code(target)}"],
+        "<i>انسخ المعرّف من قائمة المستخدمين</i>",
+    )
+
+
+def cancelled_message() -> str:
+    return messages.block(
+        "✖️ <b>تم الإلغاء</b>",
+        ["ما تغيّر شيء"],
+        "<i>أكمل من الأزرار</i>",
+    )
+
+
+def members_message(members: list[dict]) -> str:
+    """The /performance member card: each active subscriber by name and wallet."""
+    fields: list[str] = []
+    for member in members:
+        label = _safe_text(member.get("label") or member.get("name") or "-", 24) or "-"
+        fields.append(
+            f"• {label} — {messages.money(member.get('balance') or 0.0)} · "
+            f"{messages.code(member.get('closed') or 0)} مغلقة"
+        )
+    if not fields:
+        fields = ["لا مشتركين"]
+    return messages.block(
+        "👥 <b>المشتركون</b>",
+        fields,
+        "<i>المشتركون الفعّالون فقط · خاص بالأدمن</i>",
+    )
+
+
 STATUS_LABEL = {
     "pending": "بانتظار الموافقة",
     "approved": "فعّال",
@@ -470,10 +613,37 @@ STATUS_LABEL = {
 }
 
 
+def users_keyboard() -> list[list[dict]]:
+    """The /users keyboard plus a name button on every user's row."""
+    rows = messages.admin_users_keyboard(users.listing(), users.admin_id())
+    out: list[list[dict]] = []
+    covered: set[str] = set()
+    for row in rows:
+        cid = ""
+        for button in row:
+            data = str(button.get("callback_data") or "")
+            parts = data.split(":")
+            if len(parts) >= 3 and parts[1] in ("approve", "renew", "block", "unblock"):
+                cid = parts[2]
+                break
+        if cid:
+            covered.add(cid)
+            row = list(row) + [
+                {"text": "✏️ اسم", "callback_data": f"adm:name:{cid}"[:64]}
+            ]
+        out.append(row)
+    admin = users.admin_id()
+    if admin and admin not in covered:
+        out.append([{"text": "✏️ اسم", "callback_data": f"adm:name:{admin}"[:64]}])
+    return out
+
+
 def _user_lines(rec: dict) -> list[str]:
-    """Two lines per user: who and their id, then the subscription state."""
-    raw_name = " ".join(str(rec.get("name") or "-").split())[:16] or "-"
-    name = _safe(raw_name)
+    """Who and their id, their subscription state, admin name and note."""
+    tg_name = " ".join(str(rec.get("name") or "").split())[:16]
+    label_raw = " ".join(str(rec.get("label") or "").split())[:24]
+    shown = label_raw or tg_name or "-"
+    name = _safe(shown)
     cid = str(rec.get("id") or "")
     tags = []
     if cid == users.admin_id():
@@ -491,10 +661,16 @@ def _user_lines(rec: dict) -> list[str]:
         status = f"{STATUS_LABEL[st]} {messages.code(messages.stamp(until))}"
     else:
         status = STATUS_LABEL.get(st, "—")
-    return [
+    lines = [
         f"• {name}{handle}{suffix} — {messages.code(cid)}",
         f"   {status}",
     ]
+    if label_raw and tg_name and label_raw != tg_name:
+        lines.append(f"   تليغرام: {_safe(tg_name)}")
+    note = " ".join(str(rec.get("note") or "").split())[:60]
+    if note:
+        lines.append(f"   ملاحظة: {_safe(note)}")
+    return lines
 
 
 def users_message() -> str:
@@ -631,10 +807,75 @@ def run_sim(label: str, chat_id=None) -> str:
     return "sim"
 
 
+_PENDING_NAMES: dict[str, tuple[str, float]] = {}
+NAME_PROMPT_TTL = 600
+
+
+def _pending_name(chat_id) -> str | None:
+    entry = _PENDING_NAMES.get(str(chat_id))
+    if not entry:
+        return None
+    target, at = entry
+    if time.time() - at > NAME_PROMPT_TTL:
+        _PENDING_NAMES.pop(str(chat_id), None)
+        return None
+    return target
+
+
+def _split_label(text):
+    """'name | note' -> (name, note or None)."""
+    raw = str(text or "").strip()
+    if "|" in raw:
+        head, tail = raw.split("|", 1)
+    else:
+        head, tail = raw, None
+    label = " ".join(head.split()).strip()
+    note = " ".join(tail.split()).strip() if tail is not None else None
+    return label, note
+
+
+def _apply_name(target: str, text: str, chat_id=None) -> str:
+    """Save the admin's answer to the name prompt for one user."""
+    label, note = _split_label(text)
+    rec = users.set_label(target, label, note)
+    if not rec:
+        telegram.send(name_usage_message(), chat_id=chat_id)
+        return "name_usage"
+    telegram.send(
+        named_message(rec, cleared=label in ("-", "—")), chat_id=chat_id
+    )
+    return "named"
+
+
+def admin_name(args: list[str], chat_id=None) -> str:
+    """/name <id> <name> [| note] — the admin's own label for a user."""
+    if len(args) < 2:
+        telegram.send(name_usage_message(), chat_id=chat_id)
+        return "name_usage"
+    target = str(args[0]).strip()
+    if not re.fullmatch(r"[0-9]{1,20}", target) and not target.startswith("sim:"):
+        telegram.send(name_usage_message(), chat_id=chat_id)
+        return "name_usage"
+    label, note = _split_label(" ".join(args[1:]))
+    if not label:
+        telegram.send(name_usage_message(), chat_id=chat_id)
+        return "name_usage"
+    rec = users.set_label(target, label, note)
+    if not rec:
+        telegram.send(name_not_found_message(target), chat_id=chat_id)
+        return "admin_not_found"
+    telegram.send(
+        named_message(rec, cleared=label in ("-", "—")), chat_id=chat_id
+    )
+    return "named"
+
+
 def handle_admin_command(word: str, args: list[str], chat_id=None, request_id: int = 0) -> str:
     target = str(args[0]).strip() if args else ""
     if word == "/health":
         return action_health(chat_id)
+    if word in ("/name", "/اسم"):
+        return admin_name(args, chat_id)
     if word == "/grant":
         rec = None
         days = 0
@@ -675,7 +916,7 @@ def handle_admin_command(word: str, args: list[str], chat_id=None, request_id: i
     if word == "/users":
         telegram.send(
             users_message(),
-            keyboard=messages.admin_users_keyboard(users.listing(), users.admin_id()),
+            keyboard=users_keyboard(),
             chat_id=chat_id,
         )
         return "admin_users"
@@ -832,15 +1073,27 @@ def handle_message(message: dict) -> str:
             )
         if not text:
             return "bound_owner" if bound_now else "ignored_no_text"
-        if word in ADMIN_COMMANDS:
-            result = handle_admin_command(
-                word, args, chat_id, int(message.get("message_id") or 0)
-            )
-        elif word.startswith("/"):
-            result = _run_command(word, chat_id)
+        pending_target = _pending_name(chat_id)
+        if pending_target and not text.startswith("/"):
+            _PENDING_NAMES.pop(str(chat_id), None)
+            result = _apply_name(pending_target, text, chat_id)
+        elif word in ("/cancel", "/إلغاء"):
+            had_pending = bool(pending_target)
+            _PENDING_NAMES.pop(str(chat_id), None)
+            telegram.send(cancelled_message(), chat_id=chat_id)
+            result = "name_cancelled" if had_pending else "cancelled"
         else:
-            # a plain message from the admin is a broadcast to approved users
-            result = broadcast_text(text, chat_id)
+            if pending_target:
+                _PENDING_NAMES.pop(str(chat_id), None)
+            if word in ADMIN_COMMANDS:
+                result = handle_admin_command(
+                    word, args, chat_id, int(message.get("message_id") or 0)
+                )
+            elif word.startswith("/"):
+                result = _run_command(word, chat_id)
+            else:
+                # a plain message from the admin is a broadcast to approved users
+                result = broadcast_text(text, chat_id)
         if result == "unknown" and bound_now:
             return "bound_owner"
         return ("bound_owner+" if bound_now else "") + result
@@ -851,23 +1104,15 @@ def handle_message(message: dict) -> str:
     if word == "/start":
         if not _private(chat):
             return "ignored_foreign_chat"
-        first = users.get(chat_id) is None
         rec = users.register(
             chat_id, chat.get("username"), chat.get("first_name"), chat.get("last_name")
         )
         status = users.status(chat_id)
         if status == "blocked":
             return "blocked_user"
-        if first and users.admin_id():
-            name = _safe(" ".join(str(rec.get("name") or "").split())[:24] or "-")
-            uname = str(rec.get("username") or "").strip().lstrip("@")
-            user_line = f"اليوزر: {messages.iso('@' + uname)}" if uname else "اليوزر: —"
-            telegram.send(
-                messages.block(
-                    "👤 <b>طلب اشتراك جديد</b>",
-                    [f"الاسم: {name}", user_line, f"الآي دي: {messages.code(chat_id)}"],
-                    f"<i>فعّله {messages.iso('30')} يوم أو احظره من الأزرار</i>",
-                ),
+        if not rec.get("notified") and status != "approved" and users.admin_id():
+            ok_notice, _notice_detail = telegram.send(
+                new_request_message(rec),
                 keyboard=[
                     [
                         {
@@ -875,10 +1120,15 @@ def handle_message(message: dict) -> str:
                             "callback_data": f"adm:approve:{chat_id}"[:64],
                         },
                         {"text": "⛔ حظر", "callback_data": f"adm:block:{chat_id}"[:64]},
-                    ]
+                    ],
+                    [
+                        {"text": "✏️ اسم", "callback_data": f"adm:name:{chat_id}"[:64]},
+                    ],
                 ],
                 chat_id=users.admin_id(),
             )
+            if ok_notice:
+                users.mark_notified(chat_id)
         if maintenance_on():
             telegram.send(MAINTENANCE_TEXT, chat_id=chat_id)
             return "maintenance"
@@ -994,7 +1244,7 @@ def handle_callback(callback: dict) -> str:
             telegram.answer_callback(callback_id, "تم" if rec else "ما تغير")
             telegram.send(
                 users_message(),
-                keyboard=messages.admin_users_keyboard(users.listing(), users.admin_id()),
+                keyboard=users_keyboard(),
                 chat_id=chat_id,
             )
             return result
@@ -1024,11 +1274,25 @@ def handle_callback(callback: dict) -> str:
             )
             action_trades(chat_id)
             return "admin_closed"
+        if action == "name":
+            target = arg.strip()
+            rec = users.get(target)
+            if not rec and not users.is_admin(target):
+                telegram.answer_callback(callback_id, "غير موجود")
+                return "admin_not_found"
+            _PENDING_NAMES[str(chat_id)] = (target, time.time())
+            telegram.answer_callback(callback_id, "✏️ اكتب الاسم")
+            current = users.label_of(rec) if rec else ""
+            telegram.send(
+                name_prompt_message(target, current or None),
+                chat_id=chat_id,
+            )
+            return "admin_name_prompt"
         if action == "users":
             telegram.answer_callback(callback_id, "👥")
             telegram.send(
                 users_message(),
-                keyboard=messages.admin_users_keyboard(users.listing(), users.admin_id()),
+                keyboard=users_keyboard(),
                 chat_id=chat_id,
             )
             return "admin_users"
