@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import market
@@ -22,6 +23,11 @@ import store
 import telegram
 
 USE_LAST_CLOSED_BAR = os.environ.get("USE_LAST_CLOSED_BAR", "0") == "1"
+
+# Candle requests run in parallel (one thread per symbol or symbol+timeframe,
+# at most FETCH_WORKERS at once) so a market read takes about the time of the
+# slowest request instead of the sum of all of them.
+FETCH_WORKERS = max(1, int(os.environ.get("MARKET_FETCH_WORKERS", "6")))
 
 # One scan at a time: the loop, POST /scan and the button all call this.
 _SCAN_LOCK = threading.Lock()
@@ -39,15 +45,31 @@ def _drop_forming(candles: list[dict], interval: str) -> list[dict]:
     return candles
 
 
-def _candles(symbols: list[str]) -> tuple[dict[str, list[dict]], list[str]]:
+def _candles(symbols: list[str], interval: str = "1h") -> tuple[dict[str, list[dict]], list[str]]:
+    def _one(symbol: str):
+        try:
+            return symbol, _drop_forming(providers.fetch_candles(symbol, interval), interval), None
+        except Exception as exc:  # noqa: BLE001 - one symbol must not stop the rest
+            return symbol, None, f"{symbol}: {type(exc).__name__}: {exc}"
+
+    workers = max(1, min(FETCH_WORKERS, len(symbols) or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_one, symbols))
     got: dict[str, list[dict]] = {}
     errors: list[str] = []
-    for symbol in symbols:
-        try:
-            got[symbol] = _drop_forming(providers.fetch_candles(symbol, "1h"), "1h")
-        except Exception as exc:  # noqa: BLE001 - one symbol must not stop the rest
-            errors.append(f"{symbol}: {type(exc).__name__}: {exc}")
+    for symbol, rows, error in results:
+        if error:
+            errors.append(error)
+        else:
+            got[symbol] = rows
     return got, errors
+
+
+def target_reached(sig, price_now: float) -> bool:
+    """True when the price at send time is already at or past the signal's target."""
+    if str(sig.direction) == "buy":
+        return float(price_now) >= float(sig.target)
+    return float(price_now) <= float(sig.target)
 
 
 def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
@@ -62,6 +84,7 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 "closed": [],
                 "errors": [],
                 "new_signals": 0,
+                "skipped_target": 0,
                 "skipped": "maintenance",
                 "paper": paper.stats(paper.load()),
             }
@@ -73,6 +96,7 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
             "provider": providers.provider_name(),
             "symbols": {},
             "signals": [],
+            "skipped": [],
             "closed": [],
             "errors": [],
         }
@@ -98,12 +122,23 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 "fresh_signals": len(fresh),
             }
             for sig in fresh:
+                now_price = float(candles[-1]["close"])
+                entry = sig.as_dict()
+                entry["price_at_send"] = now_price
+                if target_reached(sig, now_price):
+                    # The price is already at or past the target: never send it as
+                    # a fresh entry and never open a paper trade on it.
+                    entry["alert"] = "skipped_target_reached"
+                    entry["paper_trade_id"] = None
+                    out["skipped"].append(entry)
+                    seen.add(sig.key)
+                    state["log"].append({"at": out["scan_at"], **entry})
+                    continue
                 trade = paper.open_from_signal(book, sig)
                 if trade:
                     changed_book = True
                 else:
                     trade = paper.by_key(book, sig.key)
-                now_price = float(candles[-1]["close"])
                 if trade is not None:
                     ok, detail = portfolio.open_signal(
                         "H1",
@@ -120,7 +155,6 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                     )
                 else:
                     ok, detail = False, "not_sent_dry_run"
-                entry = sig.as_dict()
                 entry["alert"] = detail
                 entry["paper_trade_id"] = trade["id"] if trade else None
                 out["signals"].append(entry)
@@ -149,6 +183,7 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
         store.save(state)
 
     out["new_signals"] = len(out["signals"])
+    out["skipped_target"] = len(out["skipped"])
     out["paper"] = paper.stats(book)
     return out
 
@@ -175,7 +210,11 @@ def market_snapshot() -> list[dict]:
 
 
 def market_read(symbols: list[str] | None = None, symbol: str | None = None) -> dict:
-    """A multi-timeframe read (4h/1h/15m) from the bot's own provider candles."""
+    """A multi-timeframe read (4h/1h/15m) from the bot's own provider candles.
+
+    Every symbol+timeframe fetch runs in parallel; results and errors keep the
+    requested order.
+    """
     wanted = [symbol] if symbol else (symbols or providers.symbols())
     out: dict = {
         "at": store.now_iso(),
@@ -183,14 +222,24 @@ def market_read(symbols: list[str] | None = None, symbol: str | None = None) -> 
         "pairs": {},
         "errors": [],
     }
+    jobs = [(sym, tf) for sym in wanted for tf in market.READ_TFS]
+
+    def _one(job):
+        sym, tf = job
+        try:
+            return sym, tf, _drop_forming(providers.fetch_candles(sym, tf), tf), None
+        except Exception as exc:  # noqa: BLE001
+            return sym, tf, [], f"{sym} {tf}: {type(exc).__name__}: {exc}"
+
+    workers = max(1, min(FETCH_WORKERS, len(jobs) or 1))
+    fetched: dict[tuple[str, str], list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for sym, tf, rows, error in pool.map(_one, jobs):
+            if error:
+                out["errors"].append(error)
+            fetched[(sym, tf)] = rows
     for sym in wanted:
-        by_tf: dict[str, list[dict]] = {}
-        for tf in market.READ_TFS:
-            try:
-                by_tf[tf] = _drop_forming(providers.fetch_candles(sym, tf), tf)
-            except Exception as exc:  # noqa: BLE001
-                out["errors"].append(f"{sym} {tf}: {type(exc).__name__}: {exc}")
-                by_tf[tf] = []
+        by_tf = {tf: fetched.get((sym, tf)) or [] for tf in market.READ_TFS}
         try:
             out["pairs"][sym] = market.read_pair(sym, by_tf)
         except Exception as exc:  # noqa: BLE001
