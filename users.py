@@ -234,6 +234,76 @@ def set_status(chat_id, new_status: str) -> dict | None:
     return rec
 
 
+MAX_LABEL = 40
+MAX_NOTE = 80
+
+
+def label_of(rec: dict | None) -> str:
+    """The admin-given name when set, else the Telegram name."""
+    rec = rec or {}
+    label = " ".join(str(rec.get("label") or "").split()).strip()
+    if label:
+        return label
+    return " ".join(str(rec.get("name") or "").split()).strip()
+
+
+def set_label(chat_id, label, note=None) -> dict | None:
+    """Save the admin's own name for a record (``-`` clears it).
+
+    Works for any registered record and for the admin himself. ``note`` is an
+    optional short note: None leaves the saved note as it was, an empty string
+    clears it.
+    """
+    cid = str(chat_id or "").strip()
+    if not cid:
+        return None
+    clean = " ".join(str(label or "").split()).strip()
+    records = all()
+    rec = records.get(cid)
+    if rec is None:
+        if not is_admin(cid):
+            return None
+        rec = {
+            "id": cid,
+            "status": "approved",
+            "role": "admin",
+            "first_seen": store.now_iso(),
+        }
+    if clean in ("-", "—"):
+        rec.pop("label", None)
+        rec.pop("note", None)
+        rec["label_at"] = store.now_iso()
+        records[cid] = rec
+        _save(records)
+        return rec
+    if not clean:
+        return None
+    rec["label"] = clean[:MAX_LABEL]
+    rec["label_at"] = store.now_iso()
+    if note is not None:
+        short = " ".join(str(note).split()).strip()[:MAX_NOTE]
+        if short:
+            rec["note"] = short
+        else:
+            rec.pop("note", None)
+    records[cid] = rec
+    _save(records)
+    return rec
+
+
+def mark_notified(chat_id) -> None:
+    """Remember that the admin has been told this chat asked to join."""
+    cid = str(chat_id or "").strip()
+    records = all()
+    rec = records.get(cid)
+    if not rec:
+        return
+    rec["notified"] = True
+    rec["notified_at"] = store.now_iso()
+    records[cid] = rec
+    _save(records)
+
+
 def set_subscription(chat_id, subscribed: bool) -> dict | None:
     """Remember whether this chat is subscribed to the required channel."""
     cid = str(chat_id or "").strip()
