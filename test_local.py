@@ -647,6 +647,145 @@ market_rows = runner.market_snapshot()
 check("market snapshot covers both symbols", len(market_rows) == 2, str([r["symbol"] for r in market_rows]))
 check("market snapshot is recorded", (store.kv_get("last_analysis") or {}).get("at") is not None)
 
+# --------------------------------------------------------------------------- v2.9: parallel read + target-reached guard
+
+import copy  # noqa: E402
+import pathlib  # noqa: E402
+import shutil  # noqa: E402
+
+_fetch_orig = providers.fetch_candles
+
+
+def _slow_fetch(symbol, interval):
+    import time as _time
+
+    _time.sleep(0.12)
+    return candles if symbol == "XAUUSD" else trend_series(0.5, 80, 300.0)
+
+
+providers.fetch_candles = _slow_fetch
+try:
+    import time as _time
+
+    _t0 = _time.time()
+    _fast_read = runner.market_read()
+    _elapsed = _time.time() - _t0
+finally:
+    providers.fetch_candles = _fetch_orig
+check(
+    "market read fetches every symbol/timeframe series in parallel",
+    set(_fast_read["pairs"]) == {"XAUUSD", "BTCUSD"}
+    and all("1h" in (p.get("trends") or {}) for p in _fast_read["pairs"].values())
+    and _elapsed < 0.5,
+    f"{_elapsed:.2f}s for 6 series at 0.12s each (sequential would be 0.72s)",
+)
+
+_data_dir = store.data_dir()
+_backup_dir = pathlib.Path(tempfile.mkdtemp(prefix="msnr-backup-"))
+for _name in ("state.json", "paper.json", "kv.json", "users.json"):
+    _src = _data_dir / _name
+    if _src.exists():
+        shutil.copy2(_src, _backup_dir / _name)
+
+_reached = copy.deepcopy(candles)
+_reached[-1] = dict(_reached[-1], high=104.0, close=103.9)   # close past the 2R target 103.37
+_reached_sell = copy.deepcopy(candles_sell)
+_reached_sell[-1] = dict(_reached_sell[-1], low=196.1, close=196.2)  # past the sell target 196.63
+
+_orig_symbols = providers.symbols
+try:
+    providers.symbols = lambda: ["XAUUSD"]
+
+    providers.fetch_candles = lambda symbol, interval: _reached
+    _st = store.load()
+    _st["seen"] = []
+    store.save(_st)
+    _trades_before = len(paper.load()["trades"])
+    _guard = runner.scan_once(send=True)
+    _tail = store.load()["log"][-1]
+    check(
+        "a buy signal whose price already reached the target is not sent or booked",
+        _guard["new_signals"] == 0
+        and _guard["skipped_target"] == 1
+        and _guard["signals"] == []
+        and len(paper.load()["trades"]) == _trades_before
+        and _tail.get("alert") == "skipped_target_reached"
+        and _tail.get("price_at_send") == 103.9
+        and _tail.get("key") in store.load()["seen"]
+        and _tail.get("paper_trade_id") is None,
+        str(_tail),
+    )
+    _again = runner.scan_once(send=True)
+    check(
+        "a skipped signal is remembered and not re-reported",
+        _again["new_signals"] == 0 and _again["skipped_target"] == 0,
+        str({k: _again.get(k) for k in ("new_signals", "skipped_target")}),
+    )
+
+    providers.fetch_candles = lambda symbol, interval: _reached_sell
+    _st = store.load()
+    _st["seen"] = []
+    store.save(_st)
+    _guard_sell = runner.scan_once(send=True)
+    check(
+        "the same guard applies to a sell whose price is already past the target",
+        _guard_sell["new_signals"] == 0 and _guard_sell["skipped_target"] == 1,
+        str(_guard_sell.get("skipped")),
+    )
+
+    providers.fetch_candles = lambda symbol, interval: candles
+    (store.data_dir() / "paper.json").unlink(missing_ok=True)
+    _st = store.load()
+    _st["seen"] = []
+    store.save(_st)
+    _open_scan = runner.scan_once(send=True)
+    check(
+        "a normal signal still sends and records price_at_send",
+        _open_scan["new_signals"] == 1
+        and _open_scan["skipped_target"] == 0
+        and _open_scan["signals"][0]["price_at_send"] == 102.8
+        and _open_scan["signals"][0]["alert"] == "sent"
+        and _open_scan["signals"][0]["paper_trade_id"] == 1
+        and _open_scan["paper"]["open"] == 1,
+        json.dumps({
+            "new": _open_scan.get("new_signals"),
+            "skipped": _open_scan.get("skipped_target"),
+            "sig": _open_scan.get("signals"),
+            "open": _open_scan.get("paper", {}).get("open"),
+        }),
+    )
+finally:
+    providers.symbols = _orig_symbols
+    providers.fetch_candles = _fetch_orig
+    for _name in ("state.json", "paper.json", "kv.json", "users.json"):
+        _bak = _backup_dir / _name
+        if _bak.exists():
+            shutil.copy2(_bak, _data_dir / _name)
+check(
+    "target_reached reads the direction right",
+    runner.target_reached(sig, sig.target) is True
+    and runner.target_reached(sig, sig.target - 0.01) is False
+    and runner.target_reached(sig_sell, sig_sell.target - 0.01) is True
+    and runner.target_reached(sig_sell, sig_sell.target + 0.01) is False,
+)
+_skipped_msg = messages.scan_message(
+    {
+        "scan_at": "2026-12-20T00:15:00+00:00",
+        "provider": "oanda",
+        "signals": [],
+        "closed": [],
+        "errors": [],
+        "new_signals": 0,
+        "skipped_target": 2,
+    }
+)
+check(
+    "the scan result reports signals skipped at the target",
+    "أُهملت" in _skipped_msg and "2" in _skipped_msg and not audit(_skipped_msg),
+    _skipped_msg,
+)
+
+
 # --------------------------------------------------------------------------- app
 
 import app as service  # noqa: E402
@@ -673,9 +812,31 @@ bot_payload = service.bot_state()
 check("bot state reports the binding", bot_payload["owner_chat_id_bound"] is True)
 check("bot state carries no chat id", "909090" not in json.dumps(bot_payload)
       and "123456" not in json.dumps(bot_payload))
+check(
+    "bot state carries the command timing fields",
+    {"last_command_seconds", "last_update_lag_seconds", "max_update_lag_seconds"}
+    <= set(bot_payload),
+    str(sorted(bot_payload)),
+)
+check(
+    "health reports the keepalive block and the loop timing fields",
+    isinstance(health_body.get("keepalive"), dict)
+    and {"url_set", "interval_minutes", "runs", "last", "error"}
+    <= set(health_body["keepalive"])
+    and {"last_command_seconds", "last_update_lag_seconds", "max_update_lag_seconds"}
+    <= set(health_body.get("loop") or {}),
+    str(health_body.get("keepalive")),
+)
+check(
+    "update lag comes from the Telegram message date, not from a button press",
+    service._update_lag({"message": {"date": datetime.now(timezone.utc).timestamp() - 12}})
+    >= 11.0
+    and service._update_lag({"callback_query": {"id": "x"}}) is None
+    and service._update_lag({}) is None,
+)
 paper_payload = service.paper_state()
 check("paper payload has the balance", paper_payload["balance"] > 0 and "open_trades" in paper_payload)
-check("version is set", service.VERSION == "2.8")
+check("version is set", service.VERSION == "2.10")
 
 # --------------------------------------------------------------------------- gold strategies
 
@@ -992,16 +1153,19 @@ check(
 )
 sent.clear()
 check(
-    "/market opens the market read with pair buttons",
+    "/market opens the H1 market digest with the pair buttons (no all-pairs button)",
     bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/market"}}) == "market"
-    and sent[-1]["keyboard"] is not None
-    and any(str(b.get("callback_data", "")).startswith("mkt:") for row in sent[-1]["keyboard"] for b in row),
+    and sent[-1]["keyboard"] == messages.market_keyboard(include_all=False)
+    and "وضع السوق الآن" in sent[-1]["text"]
+    and "الخلاصة:" in sent[-1]["text"],
+    sent[-1]["text"][:80] if sent else "",
 )
 sent.clear()
 check(
     "the Arabic /سوق command works too",
     bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/سوق"}}) == "market"
-    and sent[-1]["keyboard"] is not None,
+    and sent[-1]["keyboard"] == messages.market_keyboard(include_all=False)
+    and "وضع السوق الآن" in sent[-1]["text"],
 )
 sent.clear()
 check(
@@ -1022,7 +1186,7 @@ check(
 )
 sent.clear()
 check(
-    "pressing all-pairs opens the overview",
+    "pressing the all-pairs button brings the H1 digest back",
     bot.handle_update(
         {
             "callback_query": {
@@ -1033,7 +1197,10 @@ check(
         }
     )
     == "market"
-    and "كل الأزواج" in sent[-1]["text"],
+    and "وضع السوق الآن" in sent[-1]["text"]
+    and "الخلاصة:" in sent[-1]["text"]
+    and sent[-1]["keyboard"] == messages.market_keyboard(include_all=False),
+    sent[-1]["text"][:80] if sent else "",
 )
 
 for label, text in (
@@ -1265,27 +1432,42 @@ all_read = messages.market_read_message(
     None,
 )
 all_lines = all_read.split("\n")
-all_pair_lines = [line for line in all_lines if line.startswith("✅ <code>")]
+digest_blocks = all_read.split("\n\n")
 check(
     "all-pairs read lists every pair and passes the rules",
-    all(sym in all_read for sym in ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100"))
+    all(sym in all_read for sym in ("XAU/USD", "BTC/USD", "USD/JPY", "GBP/USD", "US100"))
     and not audit(all_read),
     str(audit(all_read)[:4]),
 )
 check(
-    "all-pairs read is one line per pair in the legacy layout",
-    all_lines[0] == "📊 قراءة السوق |كل الأزواج|"
-    and len(all_pair_lines) == 5
+    "all-pairs message is the H1 digest: title, one block per pair, summary, stamp",
+    digest_blocks[0].startswith("📊 <b>وضع السوق الآن — ")
+    and len(digest_blocks) == 8
     and all(
-        " : " in line and " · " in line and " صاعد " in line and "%" in line
-        and any(arrow in line for arrow in ("⬆️", "⬇️", "➡️"))
-        for line in all_pair_lines
-    )
-    and all_lines[-2].startswith("✅ المصدر : ")
-    and all_lines[-1].startswith("<i>توافق الشموع"),
+        len(block.split("\n")) == 5
+        and block.split("\n")[1].startswith("الاتجاه: ")
+        and block.split("\n")[2].startswith("السعر: ")
+        and block.split("\n")[3].startswith("الدعم: ")
+        and block.split("\n")[4].startswith("المقاومة: ")
+        for block in digest_blocks[1:6]
+    ),
     all_read,
 )
-order_pos = [all_read.index(sym) for sym in ("XAUUSD", "BTCUSD", "USDJPY", "GBPUSD", "US100")]
+check(
+    "digest summary counts the H1 trends and the footer carries the Berlin stamp",
+    digest_blocks[6].startswith("الخلاصة: ") and "5" in digest_blocks[6] and "صاعد" in digest_blocks[6]
+    and digest_blocks[7].startswith("<i>") and "برلين · تحديث كل ساعتين</i>" in digest_blocks[7],
+    digest_blocks[6] + " | " + digest_blocks[7],
+)
+check(
+    "digest takes its numbers from the read_pair data",
+    messages.price_text(3657.89, "XAUUSD") in all_read
+    and messages.price_text(24123.5, "US100") in all_read
+    and messages.code(messages.price_text(read_data["pairs"]["XAUUSD"]["support"], "XAUUSD")) in all_read
+    and messages.code(messages.price_text(read_data["pairs"]["XAUUSD"]["resistance"], "XAUUSD")) in all_read,
+    all_read,
+)
+order_pos = [all_read.index(sym) for sym in ("XAU/USD", "BTC/USD", "USD/JPY", "GBP/USD", "US100")]
 check(
     "all-pairs read keeps the fixed pair order",
     order_pos == sorted(order_pos),
@@ -1312,8 +1494,15 @@ check(
     all(len(row) <= 3 for row in mk),
     str([len(row) for row in mk]),
 )
-
-
+mk_plain = messages.market_keyboard(include_all=False)
+mk_plain_buttons = [b for row in mk_plain for b in row]
+check(
+    "the H1 digest keyboard carries the five pairs and no all-pairs button",
+    [b["callback_data"] for b in mk_plain_buttons]
+    == ["mkt:XAUUSD", "mkt:BTCUSD", "mkt:USDJPY", "mkt:GBPUSD", "mkt:US100"]
+    and all(len(row) <= 3 for row in mk_plain),
+    str(mk_plain_buttons),
+)
 
 # --------------------------------------------------------------------------- multi-user + admin
 
@@ -1353,6 +1542,61 @@ check(
     and "1,000.00" in sent[-1]["text"],
 )
 check("the auto reply goes to the pending chat", sent[-1]["chat_id"] == "555001")
+_admin_notes = [m for m in sent if m["chat_id"] == "123456"]
+check(
+    "the admin is told the moment a new chat sends /start: name, username, id and buttons",
+    len(_admin_notes) == 1
+    and "طلب اشتراك جديد" in _admin_notes[0]["text"]
+    and "New" in _admin_notes[0]["text"]
+    and "@newbie" in _admin_notes[0]["text"]
+    and "555001" in _admin_notes[0]["text"]
+    and [
+        b["callback_data"] for row in (_admin_notes[0]["keyboard"] or []) for b in row
+    ]
+    == ["adm:approve:555001", "adm:block:555001", "adm:name:555001"]
+    and not audit(_admin_notes[0]["text"]),
+    str(_admin_notes[0] if _admin_notes else None),
+)
+sent.clear()
+_repeat = bot.handle_update(
+    {"message": {"chat": {"id": 555001, "type": "private"}, "text": "/start"}}
+)
+check(
+    "a repeat /start from the same pending chat does not notify the admin again",
+    _repeat == "pending_request"
+    and all(m["chat_id"] != "123456" for m in sent)
+    and sent[-1]["chat_id"] == "555001",
+    str([m["chat_id"] for m in sent]),
+)
+_users_path = store.data_dir() / "users.json"
+_users_bak = _users_path.read_bytes() if _users_path.exists() else None
+sent.clear()
+try:
+    _res_nu = bot.handle_update(
+        {
+            "message": {
+                "chat": {"id": "556777", "type": "private", "first_name": "NoUser"},
+                "text": "/start",
+            }
+        }
+    )
+    _note_nu = [m for m in sent if m["chat_id"] == "123456"]
+    check(
+        "a new chat with no username still notifies the admin (username line is —)",
+        _res_nu == "pending_request"
+        and len(_note_nu) == 1
+        and "NoUser" in _note_nu[0]["text"]
+        and "اليوزر: —" in _note_nu[0]["text"]
+        and "556777" in _note_nu[0]["text"]
+        and not audit(_note_nu[0]["text"]),
+        str(_note_nu[0] if _note_nu else None),
+    )
+finally:
+    if _users_bak is not None:
+        _users_path.write_bytes(_users_bak)
+    elif _users_path.exists():
+        _users_path.unlink()
+sent.clear()
 check("pending is not among alert recipients", "555001" not in users.approved_ids())
 check(
     "pending command gets the same short reply",
@@ -1894,12 +2138,13 @@ try:
         }
     )
     check(
-        "admin market button opens the market read with the pair buttons",
+        "admin market button opens the H1 digest with the pair buttons",
         res == "market"
         and sent
-        and sent[-1]["keyboard"] == messages.market_keyboard()
-        and "قراءة السوق" in sent[-1]["text"],
-        f"{res} {sent[-1].get('keyboard') if sent else None}",
+        and sent[-1]["keyboard"] == messages.market_keyboard(include_all=False)
+        and "وضع السوق الآن" in sent[-1]["text"]
+        and "الخلاصة:" in sent[-1]["text"],
+        f"{res} {sent[-1].get('text', '')[:60] if sent else None}",
     )
     answers.clear()
     sent.clear()
@@ -2277,9 +2522,10 @@ check(
     "admin /performance renders the books",
     bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/performance"}})
     == "performance"
-    and sent[-1]["chat_id"] == "123456",
+    and sent[-1]["chat_id"] == "123456"
+    and any("أداء المحافظ" in m["text"] for m in sent),
 )
-_perf = sent[-1]["text"]
+_perf = next(m["text"] for m in sent if "أداء المحافظ" in m["text"])
 check(
     "performance shows balance, trades, win rate, total R and curve",
     all(
@@ -2303,7 +2549,7 @@ check(
     "/perf is the same screen",
     bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/perf"}})
     == "performance"
-    and "أداء المحافظ" in sent[-1]["text"],
+    and any("أداء المحافظ" in m["text"] for m in sent),
 )
 sent.clear()
 check(
@@ -2344,7 +2590,7 @@ check(
         }
     )
     == "performance"
-    and "أداء المحافظ" in sent[-1]["text"],
+    and any("أداء المحافظ" in m["text"] for m in sent),
 )
 answers.clear()
 sent.clear()
@@ -2360,7 +2606,7 @@ check(
         }
     )
     == "admin_only"
-    and "أداء المحافظ" not in (sent[-1]["text"] if sent else ""),
+    and all("أداء المحافظ" not in m["text"] for m in sent),
 )
 
 # --- monitoring: check states, one alert down, one alert back, /ready
@@ -2535,7 +2781,7 @@ try:
         _ready_ok.status_code == 200
         and set(_ready_body.keys()) == {"status", "version"}
         and _ready_body["status"] == "ok"
-        and _ready_body["version"] == "2.8",
+        and _ready_body["version"] == "2.10",
         str(_ready_body),
     )
     service._loop_state["last_run"] = datetime.fromtimestamp(
@@ -2553,12 +2799,250 @@ finally:
 
 health_ready = json.loads(service.health().body)
 check(
-    "health reports the monitor block and version 2.8",
-    health_ready.get("version") == "2.8"
+    "health reports the monitor block and version 2.10",
+    health_ready.get("version") == "2.10"
     and isinstance(health_ready.get("monitor"), dict)
     and "status" in health_ready["monitor"],
     str(health_ready.get("monitor")),
 )
 check("/ready is listed in the root endpoints", "/ready" in routes)
+
+
+# --------------------------------------------------------------------------- v2.10: request notice + admin names
+
+users.replace_all({})
+os.environ["TELEGRAM_CHAT_ID"] = "123456"
+bot._PENDING_NAMES.clear()
+sent.clear()
+answers.clear()
+
+# every new chat notifies the admin once, at registration time
+_res_new2 = bot.handle_update(
+    {
+        "message": {
+            "chat": {"id": 881001, "type": "private", "username": "second_one", "first_name": "Second"},
+            "text": "/start",
+        }
+    }
+)
+_notes2 = [m for m in sent if m["chat_id"] == "123456"]
+check(
+    "a second new chat also notifies the admin at /start",
+    _res_new2 == "pending_request"
+    and len(_notes2) == 1
+    and "881001" in _notes2[0]["text"]
+    and "Second" in _notes2[0]["text"]
+    and "@second_one" in _notes2[0]["text"]
+    and any(
+        b.get("callback_data") == "adm:name:881001"
+        for row in (_notes2[0]["keyboard"] or [])
+        for b in row
+    ),
+    str(_notes2),
+)
+check(
+    "the admin request notice follows the message rules",
+    not audit(_notes2[0]["text"]),
+    str(audit(_notes2[0]["text"])[:3]),
+)
+
+# a pending record saved before the notice existed (like 6052361312) gets one on its next /start
+_rec_legacy = users.all()
+_rec_legacy["881002"] = {
+    "id": "881002",
+    "status": "pending",
+    "role": "user",
+    "first_seen": "2026-12-19T00:00:00+00:00",
+    "name": "Old Pending",
+}
+users.replace_all(_rec_legacy)
+sent.clear()
+_res_leg = bot.handle_update(
+    {"message": {"chat": {"id": 881002, "type": "private"}, "text": "/start"}}
+)
+_notes_leg = [m for m in sent if m["chat_id"] == "123456"]
+check(
+    "a pending record with no notice yet gets one on its next /start",
+    _res_leg == "pending_request"
+    and len(_notes_leg) == 1
+    and "Old Pending" in _notes_leg[0]["text"],
+    str(_notes_leg),
+)
+sent.clear()
+bot.handle_update({"message": {"chat": {"id": 881002, "type": "private"}, "text": "/start"}})
+check(
+    "and not again after that",
+    all(m["chat_id"] != "123456" for m in sent),
+    str([m["chat_id"] for m in sent]),
+)
+
+# /name <id> <name> [| note]
+sent.clear()
+check(
+    "/name saves a label and optional note for a user",
+    bot.handle_update(
+        {"message": {"chat": {"id": 123456}, "text": "/name 881001 أبو علي | صاحب القناة"}}
+    )
+    == "named"
+    and (users.get("881001") or {}).get("label") == "أبو علي"
+    and (users.get("881001") or {}).get("note") == "صاحب القناة"
+    and "تم حفظ الاسم" in sent[-1]["text"],
+    str(users.get("881001")),
+)
+check(
+    "the /name confirmation follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+
+sent.clear()
+check(
+    "/users shows the saved name, note, handle and id",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/users"}}) == "admin_users"
+    and "أبو علي" in sent[-1]["text"]
+    and "ملاحظة: صاحب القناة" in sent[-1]["text"]
+    and "@second_one" in sent[-1]["text"]
+    and "881001" in sent[-1]["text"],
+    sent[-1]["text"],
+)
+check(
+    "the users screen follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+check(
+    "the users keyboard has a name button for every user",
+    any(
+        b.get("callback_data") == "adm:name:881001"
+        for row in (sent[-1]["keyboard"] or [])
+        for b in row
+    )
+    and any(
+        b.get("callback_data") == "adm:name:881002"
+        for row in (sent[-1]["keyboard"] or [])
+        for b in row
+    ),
+    str(sent[-1].get("keyboard")),
+)
+
+# the name button asks for the name, the next admin message saves it
+answers.clear()
+sent.clear()
+_res_prompt = bot.handle_update(
+    {
+        "callback_query": {
+            "id": "nm1",
+            "data": "adm:name:881002",
+            "message": {"message_id": 61, "chat": {"id": 123456}},
+        }
+    }
+)
+check(
+    "the name button opens a prompt for that user",
+    _res_prompt == "admin_name_prompt"
+    and "اسم المستخدم" in sent[-1]["text"]
+    and "881002" in sent[-1]["text"],
+    str(sent[-1]["text"]) if sent else "",
+)
+check(
+    "the name prompt follows the message rules",
+    not audit(sent[-1]["text"]),
+    str(audit(sent[-1]["text"])[:3]),
+)
+sent.clear()
+check(
+    "the next admin message saves that name instead of broadcasting",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "عمّو"}}) == "named"
+    and (users.get("881002") or {}).get("label") == "عمّو"
+    and "تم حفظ الاسم" in sent[-1]["text"],
+    str(users.get("881002")),
+)
+
+# cancel clears the prompt without changing anything
+sent.clear()
+bot.handle_update(
+    {
+        "callback_query": {
+            "id": "nm2",
+            "data": "adm:name:881002",
+            "message": {"message_id": 62, "chat": {"id": 123456}},
+        }
+    }
+)
+check(
+    "the name prompt can be cancelled",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/cancel"}})
+    == "name_cancelled"
+    and (users.get("881002") or {}).get("label") == "عمّو",
+)
+sent.clear()
+check(
+    "a plain admin message broadcasts again after the prompt",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "رسالة عامة"}}) == "broadcast",
+)
+
+# the admin can name himself; a dash clears a name
+sent.clear()
+check(
+    "the admin can name himself",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/name 123456 عبد العزيز"}})
+    == "named"
+    and (users.get("123456") or {}).get("label") == "عبد العزيز",
+    str(users.get("123456")),
+)
+sent.clear()
+check(
+    "a dash clears a saved name",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/name 881002 -"}}) == "named"
+    and not (users.get("881002") or {}).get("label"),
+    str(users.get("881002")),
+)
+sent.clear()
+check(
+    "/name with no name shows the usage",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/name 881002"}})
+    == "name_usage"
+    and "أمر الاسم" in sent[-1]["text"],
+)
+check(
+    "/name for an unknown id says so",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/name 999888777 أبو فلان"}})
+    == "admin_not_found"
+    and "المستخدم غير موجود" in sent[-1]["text"],
+)
+sent.clear()
+check(
+    "a non-admin cannot use /name",
+    bot.handle_update(
+        {"message": {"chat": {"id": 881001, "type": "private"}, "text": "/name 881002 Hacked"}}
+    )
+    == "pending_request"
+    and (users.get("881002") or {}).get("label") in (None, ""),
+    str(users.get("881002")),
+)
+
+# /performance and /state carry the admin name
+users.set_status("881001", "approved")
+sent.clear()
+check(
+    "/performance lists active subscribers with their saved names",
+    bot.handle_update({"message": {"chat": {"id": 123456}, "text": "/performance"}})
+    == "performance"
+    and any("أداء المحافظ" in m["text"] for m in sent)
+    and any("المشتركون" in m["text"] and "أبو علي" in m["text"] for m in sent),
+    sent[-1]["text"][-400:],
+)
+check(
+    "the performance screen with members follows the message rules",
+    all(not audit(m["text"]) for m in sent if m["chat_id"] == "123456"),
+    str([audit(m["text"])[:3] for m in sent if audit(m["text"])]),
+)
+_snap = store.snapshot()
+check(
+    "/state carries the saved admin name",
+    ((_snap.get("users") or {}).get("123456") or {}).get("label") == "عبد العزيز",
+    str((_snap.get("users") or {}).get("123456")),
+)
+bot._PENDING_NAMES.clear()
 
 print(f"\n{PASSED} checks passed")
