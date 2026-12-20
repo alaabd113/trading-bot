@@ -24,6 +24,9 @@ Background work
   * monitor loop- every MONITOR_INTERVAL_MINUTES (5) checks that the scan,
                   strategy and Telegram loops are alive and alerts the owner
                   chat once when one breaks and once when it recovers.
+  * keepalive  - every KEEPALIVE_INTERVAL_MINUTES (10) requests the service's
+                  own public URL (RENDER_EXTERNAL_URL) so a free instance
+                  does not idle to sleep; /health shows its runs and last error.
 
 It never trades: no MT5, no broker, no orders. Paper only.
 """
@@ -32,9 +35,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
@@ -50,13 +55,18 @@ import strategy_runner
 import telegram
 import users
 
-VERSION = "2.8"
+VERSION = "2.9"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
 STRATEGY_INTERVAL_MINUTES = int(os.environ.get("STRATEGY_INTERVAL_MINUTES", "5"))
 MONITOR_INTERVAL_MINUTES = monitor.interval_minutes("MONITOR_INTERVAL_MINUTES", 5)
 FRESH_BOOT_HOLD_SECONDS = int(os.environ.get("FRESH_BOOT_HOLD_SECONDS", "600"))
+KEEPALIVE_INTERVAL_MINUTES = max(1, int(os.environ.get("KEEPALIVE_INTERVAL_MINUTES", "10")))
+KEEPALIVE_URL = (
+    os.environ.get("KEEPALIVE_URL", "").strip()
+    or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+)
 STATE_RESTORE = store.restore_from_env()
 # A deploy that comes up with neither a state file nor a snapshot in the
 # environment holds the loops for a few minutes instead of alerting on a fresh
@@ -76,6 +86,12 @@ _loop_state: dict = {
     "last_poll": None,
     "poll_error": None,
     "last_command": None,
+    "last_command_seconds": None,
+    "last_update_lag_seconds": None,
+    "max_update_lag_seconds": None,
+    "keepalive_runs": 0,
+    "last_keepalive": None,
+    "keepalive_error": None,
     "strategy_runs": 0,
     "last_strategy": None,
     "last_strategy_error": None,
@@ -150,6 +166,44 @@ async def _strategy_loop() -> None:
         await asyncio.sleep(max(1, STRATEGY_INTERVAL_MINUTES) * 60)
 
 
+def _update_lag(update: dict) -> float | None:
+    """Seconds between a message's Telegram date and now (None for button presses)."""
+    message = update.get("message") or {}
+    date = message.get("date")
+    if date is None:
+        return None
+    try:
+        return round(max(0.0, time.time() - float(date)), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _keepalive_ping() -> tuple[bool, str]:
+    url = KEEPALIVE_URL.rstrip("/") + "/health"
+    try:
+        with httpx.Client(timeout=15) as client:
+            response = client.get(url)
+        return response.status_code == 200, f"HTTP {response.status_code}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+async def _keepalive_loop() -> None:
+    """Request the service's own public URL so a free instance does not idle to sleep."""
+    if not KEEPALIVE_URL:
+        return
+    await asyncio.sleep(60)
+    while True:
+        try:
+            ok, detail = await asyncio.to_thread(_keepalive_ping)
+            _loop_state["keepalive_runs"] += 1
+            _loop_state["last_keepalive"] = store.now_iso()
+            _loop_state["keepalive_error"] = None if ok else detail
+        except Exception as exc:  # noqa: BLE001
+            _loop_state["keepalive_error"] = f"{type(exc).__name__}: {exc}"
+        await asyncio.sleep(KEEPALIVE_INTERVAL_MINUTES * 60)
+
+
 async def _poll_loop() -> None:
     """Long-poll whenever a token exists; the owner chat binds itself on /start."""
     if not telegram.token_present():
@@ -165,19 +219,28 @@ async def _poll_loop() -> None:
             _loop_state["last_poll"] = store.now_iso()
             if not worked:
                 _loop_state["poll_error"] = error
-                await asyncio.sleep(5)
+                await asyncio.sleep(2)
                 continue
             _loop_state["poll_error"] = None
             for update in updates:
                 offset = max(offset, int(update.get("update_id") or 0) + 1)
+                lag = _update_lag(update)
+                started = time.time()
                 result = await asyncio.to_thread(bot.handle_update, update)
                 _loop_state["poll_updates"] += 1
+                _loop_state["last_command_seconds"] = round(time.time() - started, 2)
+                if lag is not None:
+                    _loop_state["last_update_lag_seconds"] = lag
+                    previous = _loop_state.get("max_update_lag_seconds")
+                    _loop_state["max_update_lag_seconds"] = (
+                        lag if previous is None else max(float(previous), lag)
+                    )
                 _loop_state["last_command"] = {"at": store.now_iso(), "result": result}
             if updates:
                 await asyncio.to_thread(store.kv_set, "tg_offset", offset)
         except Exception as exc:  # noqa: BLE001
             _loop_state["poll_error"] = f"{type(exc).__name__}: {exc}"
-            await asyncio.sleep(5)
+            await asyncio.sleep(2)
 
 
 @asynccontextmanager
@@ -188,6 +251,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_strategy_loop()),
         asyncio.create_task(_market_loop()),
         asyncio.create_task(_poll_loop()),
+        asyncio.create_task(_keepalive_loop()),
         asyncio.create_task(monitor.loop()),
     ]
     try:
@@ -298,6 +362,13 @@ def health() -> JSONResponse:
             "strategies": _strategy_overview(),
             "monitor_interval_minutes": MONITOR_INTERVAL_MINUTES,
             "monitor": monitor.check(_loop_state),
+            "keepalive": {
+                "url_set": bool(KEEPALIVE_URL),
+                "interval_minutes": KEEPALIVE_INTERVAL_MINUTES,
+                "runs": _loop_state.get("keepalive_runs"),
+                "last": _loop_state.get("last_keepalive"),
+                "error": _loop_state.get("keepalive_error"),
+            },
         }
     )
     return JSONResponse(body)
@@ -391,6 +462,9 @@ def bot_state() -> dict:
         "owner_chat_source": telegram.owner_source(),
         "offset": store.kv_get("tg_offset"),
         "last_command": _loop_state.get("last_command"),
+        "last_command_seconds": _loop_state.get("last_command_seconds"),
+        "last_update_lag_seconds": _loop_state.get("last_update_lag_seconds"),
+        "max_update_lag_seconds": _loop_state.get("max_update_lag_seconds"),
         "poll_runs": _loop_state.get("poll_runs"),
         "poll_updates": _loop_state.get("poll_updates"),
         "last_poll": _loop_state.get("last_poll"),
