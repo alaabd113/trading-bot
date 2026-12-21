@@ -93,6 +93,7 @@ def fresh(book_id: str) -> dict:
         "expired": [],
         "curve": [START_BALANCE],
         "seen": [],
+        "notified": [],
         "last_scan": None,
         "last_error": None,
         "last_bars": {},
@@ -120,6 +121,7 @@ def save(state: dict) -> None:
     state["trades"] = state["trades"][-500:]
     state["curve"] = state["curve"][-200:]
     state["seen"] = state["seen"][-500:]
+    state["notified"] = (state.get("notified") or [])[-500:]
     state["expired"] = state.get("expired", [])[-50:]
     path = _file(state["id"])
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")

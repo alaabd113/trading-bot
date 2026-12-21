@@ -55,7 +55,7 @@ import strategy_runner
 import telegram
 import users
 
-VERSION = "2.10"
+VERSION = "2.11"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
@@ -325,6 +325,10 @@ def health() -> JSONResponse:
     snapshot = runner.status_snapshot(_loop_state)
     state = store.load()
     bars = state.get("last_bars") or {}
+    strategy_dup_blocked = sum(
+        int(stratbooks.load(bid).get("duplicate_sends_blocked") or 0)
+        for bid in stratbooks.BOOK_IDS
+    )
     body = dict(snapshot)
     body.update(
         {
@@ -358,6 +362,10 @@ def health() -> JSONResponse:
             "state_seed_present": bool(
                 (os.environ.get("PAPER_STATE_GZ") or os.environ.get("PAPER_STATE_JSON") or "").strip()
             ),
+            "duplicate_sends_blocked": int(snapshot.get("duplicate_sends_blocked") or 0)
+            + strategy_dup_blocked,
+            "duplicate_sends_blocked_h1": int(snapshot.get("duplicate_sends_blocked") or 0),
+            "duplicate_sends_blocked_strategies": strategy_dup_blocked,
             "users": _users_overview(),
             "strategies": _strategy_overview(),
             "monitor_interval_minutes": MONITOR_INTERVAL_MINUTES,
