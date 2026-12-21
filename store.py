@@ -2,7 +2,7 @@
 
 On Render's free plan the disk is not persistent: after a redeploy or a spin
 down, the file starts empty and a still-live gap can alert one more time.
-Attach a paid disk and point DATA_DIR at it if that matters.
+Durable state lives outside the host (see persist.py and PAPER_STATE_GZ).
 """
 
 from __future__ import annotations
@@ -118,31 +118,14 @@ def snapshot() -> dict:
     }
 
 
-def restore_from_env() -> str:
-    """Rebuild state on a fresh disk from PAPER_STATE_GZ / PAPER_STATE_JSON.
+def has_local_state() -> bool:
+    return _file().exists()
 
-    Called at startup, before any loop runs. A host without a persistent disk
-    wipes data/ on every deploy; with the snapshot stored in the environment
-    the bot comes back with the same balance, trades and seen signals.
-    """
-    if _file().exists():
-        return "exists"
-    blob = (
-        os.environ.get("PAPER_STATE_GZ")
-        or os.environ.get("PAPER_STATE_JSON")
-        or ""
-    ).strip()
-    if not blob:
-        return "empty"
-    try:
-        if blob.startswith("{"):
-            payload = json.loads(blob)
-        else:
-            payload = json.loads(gzip.decompress(base64.b64decode(blob)).decode("utf-8"))
-    except Exception:  # noqa: BLE001 - a bad value must not stop the service
-        return "invalid"
+
+def apply_payload(payload: dict) -> bool:
+    """Write a whole snapshot (paper, store, kv, users, books, club) to disk."""
     if not isinstance(payload, dict):
-        return "invalid"
+        return False
     data_dir()
     paper_payload = payload.get("paper")
     if isinstance(paper_payload, dict):
@@ -169,4 +152,56 @@ def restore_from_env() -> str:
         import portfolio
 
         portfolio.restore_state(club)
+    return True
+
+
+def decode_env_payload() -> dict | None:
+    blob = (
+        os.environ.get("PAPER_STATE_GZ")
+        or os.environ.get("PAPER_STATE_JSON")
+        or ""
+    ).strip()
+    if not blob:
+        return None
+    try:
+        if blob.startswith("{"):
+            payload = json.loads(blob)
+        else:
+            payload = json.loads(gzip.decompress(base64.b64decode(blob)).decode("utf-8"))
+    except Exception:  # noqa: BLE001 - a bad value must not stop the service
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def restore_from_env() -> str:
+    """Rebuild state on a fresh disk from PAPER_STATE_GZ / PAPER_STATE_JSON.
+
+    Called at startup, before any loop runs. A host without a persistent disk
+    wipes data/ on every deploy; with the snapshot stored in the environment
+    the bot comes back with the same balance, trades and seen signals.
+    """
+    if has_local_state():
+        return "exists"
+    # Newest snapshot in the GitHub repo first (see persist.py); it applies the
+    # payload itself and returns "restored:<source>". Falls through to the
+    # environment snapshot when the repo gives nothing.
+    try:
+        import persist
+
+        remote = persist.restore_latest()
+        if remote not in ("empty", "unavailable", "invalid"):
+            return remote
+    except Exception:  # noqa: BLE001 - the repo must never block boot
+        pass
+    blob = (
+        os.environ.get("PAPER_STATE_GZ")
+        or os.environ.get("PAPER_STATE_JSON")
+        or ""
+    ).strip()
+    if not blob:
+        return "empty"
+    payload = decode_env_payload()
+    if payload is None:
+        return "invalid"
+    apply_payload(payload)
     return "restored"
