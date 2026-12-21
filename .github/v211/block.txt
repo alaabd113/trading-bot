@@ -1,0 +1,192 @@
+# --------------------------------------------------------------------------- v2.11: duplicate-send guard
+
+_prev_data_dir = os.environ.get("DATA_DIR")
+_dup_dir = tempfile.mkdtemp(prefix="msnr-dup-")
+os.environ["DATA_DIR"] = _dup_dir
+os.environ["TELEGRAM_CHAT_ID"] = "123456"
+telegram.send = fake_send
+sent.clear()
+
+_orig_symbols_dup = providers.symbols
+_orig_fetch_dup = providers.fetch_candles
+providers.symbols = lambda: ["XAUUSD"]
+providers.fetch_candles = lambda symbol, interval: candles
+
+_first_dup = runner.scan_once(send=True)
+check(
+    "v2.11 baseline: a fresh H1 signal opens one trade and is sent once",
+    _first_dup["new_signals"] == 1
+    and _first_dup["paper"]["open"] == 1
+    and len(sent) >= 1
+    and _first_dup["duplicate_sends_blocked"] == 0,
+    json.dumps({"new": _first_dup.get("new_signals"), "sent": len(sent)}),
+)
+_dup_key = _first_dup["signals"][0]["key"]
+_dup_trade_id = _first_dup["signals"][0]["paper_trade_id"]
+
+# seen lost, trade still in the paper book
+_dup_state = store.load()
+_dup_state["seen"] = []
+store.save(_dup_state)
+sent.clear()
+_lost_seen = runner.scan_once(send=True)
+check(
+    "v2.11 seen lost with the trade in the book: no second send",
+    _lost_seen["new_signals"] == 0
+    and len(sent) == 0
+    and _lost_seen["duplicate_sends_blocked"] == 1
+    and _lost_seen["duplicates_blocked"][0]["alert"] == "skipped_duplicate_trade"
+    and _lost_seen["duplicates_blocked"][0]["paper_trade_id"] == _dup_trade_id
+    and _dup_key in store.load()["seen"]
+    and store.load()["duplicate_sends_blocked"] == 1
+    and len(paper.load()["trades"]) == 1,
+    json.dumps({"sent": len(sent), "dups": _lost_seen.get("duplicates_blocked")}),
+)
+
+# disk wipe + restore from PAPER_STATE_GZ that has the trade but not the seen key
+_dup_snapshot = store.snapshot()
+_dup_snapshot["store"]["seen"] = []
+_dup_blob = base64.b64encode(gzip.compress(json.dumps(_dup_snapshot).encode())).decode()
+for _p in (
+    store.data_dir() / "paper.json",
+    store._file(),
+    store._kv_file(),
+    store.data_dir() / "users.json",
+    store.data_dir() / "club.json",
+):
+    _p.unlink(missing_ok=True)
+_sdir_dup = store.data_dir() / "strategies"
+if _sdir_dup.exists():
+    for _p in _sdir_dup.iterdir():
+        _p.unlink()
+os.environ["PAPER_STATE_GZ"] = _dup_blob
+check(
+    "v2.11 restore brings back the trade without the seen key",
+    store.restore_from_env() == "restored"
+    and paper.by_key(paper.load(), _dup_key) is not None
+    and _dup_key not in store.load()["seen"],
+)
+sent.clear()
+_restored_scan = runner.scan_once(send=True)
+check(
+    "v2.11 after restore without seen: the existing trade blocks the duplicate send",
+    _restored_scan["new_signals"] == 0
+    and len(sent) == 0
+    and len(paper.load()["trades"]) == 1
+    and _dup_key in store.load()["seen"]
+    and store.load()["duplicate_sends_blocked"] == 2
+    and _restored_scan["duplicate_sends_blocked_total"] == 2,
+    json.dumps({"sent": len(sent), "signal": _restored_scan.get("signals")}),
+)
+os.environ.pop("PAPER_STATE_GZ", None)
+
+# a closed trade is guarded the same way (any status)
+_dup_book = paper.load()
+for _t in _dup_book["trades"]:
+    _t["status"] = "closed"
+paper.save(_dup_book)
+_dup_state = store.load()
+_dup_state["seen"] = []
+store.save(_dup_state)
+sent.clear()
+_closed_scan = runner.scan_once(send=True)
+check(
+    "v2.11 the guard also covers a trade that is already closed",
+    _closed_scan["new_signals"] == 0
+    and len(sent) == 0
+    and _closed_scan["duplicates_blocked"][0]["existing_status"] == "closed",
+    json.dumps(_closed_scan.get("duplicates_blocked")),
+)
+
+# strategy books: an event already announced is never sent again
+_dup_strat = stratbooks.fresh("SAC")
+_sac_sig_dup = {
+    "strategy": "SAC",
+    "direction": "buy",
+    "entry": 4000.0,
+    "stop": 3990.0,
+    "tp1": 4020.0,
+    "tp2": 4030.0,
+    "tp3": 4040.0,
+    "t": 1797607500,
+}
+_ev_dup = stratbooks.create_signal(_dup_strat, "SAC", _sac_sig_dup, "XAUUSD")
+_dup_trade = _ev_dup["trade"]
+_sac_candles = {
+    "XAUUSD": {"15m": [{"ts": 1797607500, "open": 4000, "high": 4001, "low": 3999, "close": 4000}]}
+}
+sent.clear()
+_ann1 = strategy_runner.announce_events(_dup_strat, "SAC", [_ev_dup], _sac_candles, send=True)
+check(
+    "v2.11 strategy book: an open event is sent once and recorded",
+    _ann1["opened"] == 1
+    and _ann1["blocked"] == 0
+    and len(sent) >= 1
+    and _dup_trade["alert_open"] == "sent"
+    and strategy_runner.event_key(_ev_dup) in _dup_strat["notified"],
+    json.dumps(_ann1),
+)
+sent.clear()
+_ann2 = strategy_runner.announce_events(_dup_strat, "SAC", [_ev_dup], _sac_candles, send=True)
+check(
+    "v2.11 strategy book: the same event is blocked the second time",
+    _ann2["opened"] == 0
+    and _ann2["blocked"] == 1
+    and len(sent) == 0
+    and _dup_strat["duplicate_sends_blocked"] == 1,
+    json.dumps(_ann2),
+)
+_dup_strat["notified"] = []
+sent.clear()
+_ann3 = strategy_runner.announce_events(_dup_strat, "SAC", [_ev_dup], _sac_candles, send=True)
+check(
+    "v2.11 strategy book: the trade's own sent marker blocks a repeat too",
+    _ann3["blocked"] == 1 and len(sent) == 0,
+    json.dumps(_ann3),
+)
+_ev_close = {"type": "close", "book": "SAC", "trade": _dup_trade}
+sent.clear()
+_ann4 = strategy_runner.announce_events(_dup_strat, "SAC", [_ev_close], _sac_candles, send=True)
+check(
+    "v2.11 strategy book: a close event is sent once",
+    _ann4["closed"] == 1
+    and _ann4["blocked"] == 0
+    and len(sent) >= 1
+    and _dup_trade["alert_close"] == "sent",
+    json.dumps(_ann4),
+)
+sent.clear()
+_ann5 = strategy_runner.announce_events(_dup_strat, "SAC", [_ev_close], _sac_candles, send=True)
+check(
+    "v2.11 strategy book: the same close event is blocked the second time",
+    _ann5["closed"] == 0 and _ann5["blocked"] == 1 and len(sent) == 0,
+    json.dumps(_ann5),
+)
+stratbooks.save(_dup_strat)
+check(
+    "v2.11 strategy book keeps its notified ledger across a save/load",
+    strategy_runner.event_key(_ev_close) in stratbooks.load("SAC")["notified"]
+    and stratbooks.load("SAC")["duplicate_sends_blocked"] == 3,
+)
+
+_dup_health = json.loads(service.health().body)
+check(
+    "v2.11 /health reports duplicate_sends_blocked (H1 + strategies)",
+    _dup_health.get("duplicate_sends_blocked_h1") == 3
+    and _dup_health.get("duplicate_sends_blocked_strategies") == 3
+    and _dup_health.get("duplicate_sends_blocked") == 6,
+    json.dumps({
+        "h1": _dup_health.get("duplicate_sends_blocked_h1"),
+        "strategies": _dup_health.get("duplicate_sends_blocked_strategies"),
+        "total": _dup_health.get("duplicate_sends_blocked"),
+    }),
+)
+
+providers.symbols = _orig_symbols_dup
+providers.fetch_candles = _orig_fetch_dup
+if _prev_data_dir is None:
+    os.environ.pop("DATA_DIR", None)
+else:
+    os.environ["DATA_DIR"] = _prev_data_dir
+sent.clear()
+

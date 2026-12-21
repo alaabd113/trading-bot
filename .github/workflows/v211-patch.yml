@@ -1,0 +1,22 @@
+name: v211-patch
+on:
+  push:
+    paths:
+      - '.github/v211/**'
+      - '.github/workflows/v211-patch.yml'
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch test_local.py
+        run: python3 .github/v211/patch.py
+      - name: Commit
+        run: |
+          git config user.name "pally-bot"
+          git config user.email "pally-bot@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "v2.11: tests for duplicate-send guard + version 2.11"
+          git push
