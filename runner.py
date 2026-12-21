@@ -85,18 +85,23 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 "errors": [],
                 "new_signals": 0,
                 "skipped_target": 0,
+                "duplicates_blocked": [],
+                "duplicate_sends_blocked": 0,
                 "skipped": "maintenance",
                 "paper": paper.stats(paper.load()),
             }
         state = store.load()
         seen = set(state["seen"])
         book = paper.load()
+        dup_blocked_total = int(state.get("duplicate_sends_blocked") or 0)
+        dup_blocked_scan = 0
         out: dict = {
             "scan_at": store.now_iso(),
             "provider": providers.provider_name(),
             "symbols": {},
             "signals": [],
             "skipped": [],
+            "duplicates_blocked": [],
             "closed": [],
             "errors": [],
         }
@@ -134,12 +139,25 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                     seen.add(sig.key)
                     state["log"].append({"at": out["scan_at"], **entry})
                     continue
+                existing = paper.by_key(book, sig.key)
+                if existing is not None:
+                    # This signal already has a trade in the book (open or
+                    # closed), so it was announced when it was opened. A
+                    # restart can restore state without the seen key (the
+                    # free disk is wiped and PAPER_STATE_GZ carries the
+                    # book); the book itself is the guard: record the key,
+                    # count the blocked duplicate and never send it again.
+                    entry["alert"] = "skipped_duplicate_trade"
+                    entry["paper_trade_id"] = existing.get("id")
+                    entry["existing_status"] = existing.get("status")
+                    out["duplicates_blocked"].append(entry)
+                    dup_blocked_scan += 1
+                    seen.add(sig.key)
+                    state["log"].append({"at": out["scan_at"], **entry})
+                    continue
                 trade = paper.open_from_signal(book, sig)
-                if trade:
-                    changed_book = True
-                else:
-                    trade = paper.by_key(book, sig.key)
                 if trade is not None:
+                    changed_book = True
                     ok, detail = portfolio.open_signal(
                         "H1",
                         trade,
@@ -149,6 +167,8 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                         send=send,
                     )
                 elif send:
+                    # No trade was opened and the key is not in the book at
+                    # all: a plain alert is still allowed.
                     ok, detail = telegram.send(
                         messages.signal_message(sig, None, now_price=now_price),
                         messages.signal_keyboard(sig.key),
@@ -180,10 +200,13 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
         state["last_prices"] = last_prices
         state["last_scan"] = out["scan_at"]
         state["last_error"] = "; ".join(out["errors"]) or None
+        state["duplicate_sends_blocked"] = dup_blocked_total + dup_blocked_scan
         store.save(state)
 
     out["new_signals"] = len(out["signals"])
     out["skipped_target"] = len(out["skipped"])
+    out["duplicate_sends_blocked"] = dup_blocked_scan
+    out["duplicate_sends_blocked_total"] = dup_blocked_total + dup_blocked_scan
     out["paper"] = paper.stats(book)
     return out
 
@@ -269,5 +292,6 @@ def status_snapshot(loop: dict | None = None) -> dict:
         "paper_win_rate": stats["win_rate"],
         "last_analysis": analysis.get("at"),
         "alerts_sent": len(state.get("log") or []),
+        "duplicate_sends_blocked": int(state.get("duplicate_sends_blocked") or 0),
         "loop": loop or {},
     }

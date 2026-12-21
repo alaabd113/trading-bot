@@ -166,6 +166,97 @@ def _mark_bar(book: dict, book_id: str, symbol: str, candles: dict) -> None:
         book.setdefault("last_bars", {})[symbol] = int(rows[-1]["ts"])
 
 
+_EVENT_MARKERS = {
+    "open": "alert_open",
+    "tp1": "alert_tp1",
+    "tp2": "alert_tp2",
+    "close": "alert_close",
+}
+
+
+def event_key(ev: dict) -> str:
+    """One stable key per book trade event (trade key + event type)."""
+    trade = ev.get("trade") or {}
+    return f"{trade.get('key')}|{ev.get('type')}"
+
+
+def _already_announced(book: dict, trade: dict, ev_type: str, known: set) -> bool:
+    """True when this event was already sent (ledger or marker on the trade)."""
+    if event_key({"trade": trade, "type": ev_type}) in known:
+        return True
+    marker = _EVENT_MARKERS.get(ev_type)
+    return bool(marker and trade.get(marker) == "sent")
+
+
+def announce_events(
+    book: dict, book_id: str, events: list[dict], candles: dict, send: bool = True
+) -> dict:
+    """Send one message per opened/closed book event, once.
+
+    ``book["notified"]`` keeps the event keys that were already announced and
+    is saved with the book; the trade's own alert_* "sent" marker counts as
+    well. After a restart restores an older snapshot, an event that was
+    already sent is therefore never sent a second time.
+    """
+    cfg = stratbooks.BOOKS[book_id]
+    notified = list(book.get("notified") or [])
+    known = set(notified)
+    opened = 0
+    closed = 0
+    blocked = 0
+    for ev in events:
+        trade = ev["trade"]
+        ev_type = ev.get("type")
+        key = event_key(ev)
+        if _already_announced(book, trade, ev_type, known):
+            marker = _EVENT_MARKERS.get(ev_type)
+            if marker and not trade.get(marker):
+                trade[marker] = "duplicate_blocked"
+            blocked += 1
+            continue
+        ok = False
+        detail = None
+        if ev_type == "open":
+            opened += 1
+            rows_now = (candles.get(trade["symbol"]) or {}).get(cfg["interval"]) or []
+            now_price = float(rows_now[-1]["close"]) if rows_now else float(trade["entry"])
+            ok, detail = portfolio.open_signal(
+                book_id,
+                trade,
+                strategy_messages.strategy_open_message(book_id, trade, now_price=now_price),
+                send=send,
+            )
+            trade["alert_open"] = detail
+        elif ev_type in ("tp1", "tp2"):
+            level = 1 if ev_type == "tp1" else 2
+            ok, detail = portfolio.update_signal(
+                book_id,
+                trade,
+                f"tp{level}",
+                strategy_messages.strategy_tp_message(book_id, trade, level),
+                send=send,
+            )
+            trade[f"alert_tp{level}"] = detail
+        elif ev_type == "close":
+            closed += 1
+            summary = stratbooks.stats(book)
+            ok, detail = portfolio.update_signal(
+                book_id,
+                trade,
+                "close",
+                strategy_messages.strategy_close_message(book_id, trade, summary),
+                send=send,
+            )
+            trade["alert_close"] = detail
+        if send and ok and key not in known:
+            notified.append(key)
+            known.add(key)
+    book["notified"] = notified[-500:]
+    if blocked:
+        book["duplicate_sends_blocked"] = int(book.get("duplicate_sends_blocked") or 0) + blocked
+    return {"opened": opened, "closed": closed, "blocked": blocked}
+
+
 def run_once(send: bool = True) -> dict:
     with _RUN_LOCK:
         if store.kv_get("maintenance"):
@@ -209,46 +300,9 @@ def run_once(send: bool = True) -> dict:
             for symbol in cfg["symbols"]:
                 _mark_bar(book, book_id, symbol, candles)
 
-            opened = 0
-            closed = 0
-            for ev in events:
-                trade = ev["trade"]
-                if ev["type"] == "open":
-                    opened += 1
-                    rows_now = (
-                        (candles.get(trade["symbol"]) or {}).get(cfg["interval"]) or []
-                    )
-                    now_price = float(rows_now[-1]["close"]) if rows_now else float(trade["entry"])
-                    ok, detail = portfolio.open_signal(
-                        book_id,
-                        trade,
-                        strategy_messages.strategy_open_message(
-                            book_id, trade, now_price=now_price
-                        ),
-                        send=send,
-                    )
-                    trade["alert_open"] = detail
-                elif ev["type"] in ("tp1", "tp2"):
-                    level = 1 if ev["type"] == "tp1" else 2
-                    ok, detail = portfolio.update_signal(
-                        book_id,
-                        trade,
-                        f"tp{level}",
-                        strategy_messages.strategy_tp_message(book_id, trade, level),
-                        send=send,
-                    )
-                    trade[f"alert_tp{level}"] = detail
-                elif ev["type"] == "close":
-                    closed += 1
-                    summary = stratbooks.stats(book)
-                    ok, detail = portfolio.update_signal(
-                        book_id,
-                        trade,
-                        "close",
-                        strategy_messages.strategy_close_message(book_id, trade, summary),
-                        send=send,
-                    )
-                    trade["alert_close"] = detail
+            counts = announce_events(book, book_id, events, candles, send=send)
+            opened = counts["opened"]
+            closed = counts["closed"]
 
             book["last_scan"] = out["scan_at"]
             book_errors.extend(errors)
@@ -271,6 +325,7 @@ def run_once(send: bool = True) -> dict:
                 "pending": len(stratbooks.pending_orders(book)),
                 "opened": opened,
                 "closed": closed,
+                "duplicate_sends_blocked": int(book.get("duplicate_sends_blocked") or 0),
                 "error": book["last_error"],
             }
         return out
