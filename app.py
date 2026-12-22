@@ -47,6 +47,7 @@ import bot
 import messages
 import monitor
 import paper
+import persist
 import providers
 import runner
 import store
@@ -55,7 +56,7 @@ import strategy_runner
 import telegram
 import users
 
-VERSION = "2.11"
+VERSION = "2.12"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))
@@ -67,11 +68,20 @@ KEEPALIVE_URL = (
     os.environ.get("KEEPALIVE_URL", "").strip()
     or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 )
-STATE_RESTORE = store.restore_from_env()
+# Durable state first: the newest snapshot in the GitHub repo (or the one in
+# the environment, whichever is newer), then the environment snapshot alone.
+STATE_RESTORE = "empty"
+try:
+    STATE_RESTORE = persist.restore_latest()
+except Exception as exc:  # noqa: BLE001 - the repo must never block boot
+    persist.status["last_error"] = f"restore: {type(exc).__name__}: {exc}"
+if STATE_RESTORE in ("empty", "unavailable", "invalid"):
+    STATE_RESTORE = store.restore_from_env()
 # A deploy that comes up with neither a state file nor a snapshot in the
 # environment holds the loops for a few minutes instead of alerting on a fresh
 # 1,000 book; a deploy that restored a snapshot starts at once.
 BOOT_HOLD_SECONDS = FRESH_BOOT_HOLD_SECONDS if STATE_RESTORE == "empty" else 0
+persist.prime_fingerprint()
 
 _loop_state: dict = {
     "scan_running": False,
@@ -243,6 +253,19 @@ async def _poll_loop() -> None:
             await asyncio.sleep(2)
 
 
+async def _state_push_loop() -> None:
+    """Write the snapshot to the GitHub repo whenever the state changes."""
+    if not persist.token():
+        return
+    await asyncio.sleep(STARTUP_DELAY_SECONDS)
+    while True:
+        try:
+            await asyncio.to_thread(persist.push_if_changed)
+        except Exception as exc:  # noqa: BLE001
+            persist.status["last_error"] = f"{type(exc).__name__}: {exc}"
+        await asyncio.sleep(persist.PUSH_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     monitor.bind(_loop_state, STARTUP_DELAY_SECONDS + BOOT_HOLD_SECONDS)
@@ -252,6 +275,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_market_loop()),
         asyncio.create_task(_poll_loop()),
         asyncio.create_task(_keepalive_loop()),
+        asyncio.create_task(_state_push_loop()),
         asyncio.create_task(monitor.loop()),
     ]
     try:
@@ -356,6 +380,15 @@ def health() -> JSONResponse:
             "last_strategy": _loop_state.get("last_strategy"),
             "last_strategy_error": _loop_state.get("last_strategy_error"),
             "state_restore": STATE_RESTORE,
+            "state_persist": {
+                "repo": persist.REPO,
+                "enabled": persist.status.get("enabled"),
+                "restore": persist.status.get("restore"),
+                "restore_at": persist.status.get("restore_at"),
+                "pushes": persist.status.get("pushes"),
+                "last_push": persist.status.get("last_push"),
+                "last_error": persist.status.get("last_error"),
+            },
             "startup_hold_seconds": BOOT_HOLD_SECONDS,
             "maintenance": bot.maintenance_on(),
             "required_channel": bot.required_channel() or None,
