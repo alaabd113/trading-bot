@@ -72,6 +72,13 @@ def target_reached(sig, price_now: float) -> bool:
     return float(price_now) <= float(sig.target)
 
 
+def stop_reached(sig, price_now: float) -> bool:
+    """True when the price at send time is already at or past the signal's stop."""
+    if str(sig.direction) == "buy":
+        return float(price_now) <= float(sig.stop)
+    return float(price_now) >= float(sig.stop)
+
+
 def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
     symbols = symbols or providers.symbols()
     with _SCAN_LOCK:
@@ -130,10 +137,14 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 now_price = float(candles[-1]["close"])
                 entry = sig.as_dict()
                 entry["price_at_send"] = now_price
-                if target_reached(sig, now_price):
-                    # The price is already at or past the target: never send it as
-                    # a fresh entry and never open a paper trade on it.
-                    entry["alert"] = "skipped_target_reached"
+                if target_reached(sig, now_price) or stop_reached(sig, now_price):
+                    # The price is already at or past the target or the stop: never
+                    # send it as a fresh entry and never open a paper trade on it.
+                    entry["alert"] = (
+                        "skipped_target_reached"
+                        if target_reached(sig, now_price)
+                        else "skipped_stop_reached"
+                    )
                     entry["paper_trade_id"] = None
                     out["skipped"].append(entry)
                     seen.add(sig.key)
@@ -155,7 +166,12 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                     seen.add(sig.key)
                     state["log"].append({"at": out["scan_at"], **entry})
                     continue
-                trade = paper.open_from_signal(book, sig)
+                trade = paper.open_from_signal(
+                    book,
+                    sig,
+                    fill_price=now_price,
+                    opened_ts=int(datetime.now(timezone.utc).timestamp()),
+                )
                 if trade is not None:
                     changed_book = True
                     ok, detail = portfolio.open_signal(
@@ -181,7 +197,16 @@ def scan_once(symbols: list[str] | None = None, send: bool = True) -> dict:
                 seen.add(sig.key)
                 state["log"].append({"at": out["scan_at"], **entry})
 
-        closed = [t for t in paper.evaluate(book, candles_by_symbol) if t.get("exit") is not None]
+        minute_by_symbol: dict[str, list[dict]] = {}
+        open_symbols = sorted({t["symbol"] for t in paper.open_trades(book) if t.get("entry_ts")})
+        if open_symbols:
+            minute_by_symbol, minute_errors = _candles(open_symbols, "1m")
+            out["errors"].extend(minute_errors)
+        closed = [
+            t
+            for t in paper.evaluate(book, candles_by_symbol, minute_by_symbol)
+            if t.get("exit") is not None
+        ]
         if closed:
             changed_book = True
             summary = paper.stats(book)
