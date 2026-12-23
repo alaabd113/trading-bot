@@ -56,7 +56,7 @@ import strategy_runner
 import telegram
 import users
 
-VERSION = "2.12"
+VERSION = "2.13"
 INTERVAL_MINUTES = int(os.environ.get("SCAN_INTERVAL_MINUTES", "5"))
 MARKET_INTERVAL_MINUTES = int(os.environ.get("MARKET_INTERVAL_MINUTES", "120"))
 STARTUP_DELAY_SECONDS = int(os.environ.get("STARTUP_DELAY_SECONDS", "20"))

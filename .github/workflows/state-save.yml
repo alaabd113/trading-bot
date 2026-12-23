@@ -1,14 +1,20 @@
 name: state-save
 
-# Pulls the bot's live state every 5 minutes and keeps it in the repo as
-# backup/state-live.json.gz — the file the bot reads at boot (see persist.py).
-# No secret is needed: it only reads the bot's public /state and commits with
+# Pulls the bot's live state every 5 minutes and keeps it in the repo:
+#  - backup/state-live.json.gz every time the snapshot is newer (the file the bot
+#    reads at boot, see persist.py);
+#  - once a day after 22:30 UTC (the daily backup time): backup/state.json,
+#    backup/paper.json, backup/health.json and backup/history/YYYY-MM-DD.json.
+# No secret is needed: it only reads the bot's public endpoints and commits with
 # the workflow's own token. It never writes an older snapshot over a newer one.
 
 on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/state-save.yml
 
 permissions:
   contents: write
@@ -23,17 +29,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Pull the live state
+      - name: Pull the live state and the backup files
         run: |
           set -euo pipefail
-          curl -fsS --max-time 40 https://msnr-fvg-bot.onrender.com/state -o /tmp/state.json
+          ok=0
+          for i in 1 2 3; do
+            if curl -fsS --max-time 60 https://msnr-fvg-bot.onrender.com/state -o /tmp/state.json \
+               && python3 -c "import json,sys; d=json.load(open('/tmp/state.json')); sys.exit(0 if isinstance(d, dict) and d.get('at') else 1)"; then
+              ok=1
+              break
+            fi
+            sleep 20
+          done
+          [ "$ok" = 1 ]
+          curl -fsS --max-time 40 https://msnr-fvg-bot.onrender.com/paper -o /tmp/paper.json
+          curl -fsS --max-time 40 https://msnr-fvg-bot.onrender.com/health -o /tmp/health.json
           python3 - <<'PY'
           import gzip, json, pathlib
 
-          snap = json.loads(pathlib.Path('/tmp/state.json').read_text(encoding='utf-8'))
-          if not isinstance(snap, dict) or not snap.get('at'):
-              raise SystemExit('bad snapshot: no at')
+          state_path = pathlib.Path('/tmp/state.json')
+          snap = json.loads(state_path.read_text(encoding='utf-8'))
+          new_at = str(snap.get('at'))
+          paper_raw = pathlib.Path('/tmp/paper.json').read_text(encoding='utf-8').strip()
+          health_raw = pathlib.Path('/tmp/health.json').read_text(encoding='utf-8').strip()
+          json.loads(paper_raw)
+          json.loads(health_raw)
+          flag = pathlib.Path('/tmp/changed')
+          msg = pathlib.Path('/tmp/msg')
 
+          # 1) live snapshot for the bot's boot restore (gzip)
           out = pathlib.Path('backup/state-live.json.gz')
           old_at = ''
           if out.exists():
@@ -41,32 +65,45 @@ jobs:
                   old_at = str(json.loads(gzip.decompress(out.read_bytes())).get('at') or '')
               except Exception:
                   old_at = ''
-          new_at = str(snap.get('at'))
-          if new_at <= old_at:
+          if new_at > old_at:
+              blob = gzip.compress(
+                  json.dumps(snap, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+                  compresslevel=9,
+                  mtime=0,
+              )
+              if not out.exists() or out.read_bytes() != blob:
+                  out.write_bytes(blob)
+                  flag.write_text('1')
+                  msg.write_text('state auto-save %s' % new_at)
+                  print('saved state-live at', new_at, len(blob), 'bytes')
+              else:
+                  print('same bytes:', new_at)
+          else:
               print('no newer state:', new_at, '<=', old_at)
-              pathlib.Path('/tmp/unchanged').write_text('1')
-              raise SystemExit(0)
 
-          out.parent.mkdir(parents=True, exist_ok=True)
-          blob = gzip.compress(
-              json.dumps(snap, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
-              compresslevel=9,
-              mtime=0,
-          )
-          if out.exists() and out.read_bytes() == blob:
-              print('same bytes:', new_at)
-              pathlib.Path('/tmp/unchanged').write_text('1')
-              raise SystemExit(0)
-          out.write_bytes(blob)
-          print('saved state at', new_at, len(blob), 'bytes')
+          # 2) daily backup files once a day, after 22:30 UTC
+          day = new_at[:10]
+          hist = pathlib.Path('backup/history/%s.json' % day)
+          if new_at[11:16] >= '22:30' and not hist.exists():
+              hist.parent.mkdir(parents=True, exist_ok=True)
+              state_bytes = state_path.read_bytes()
+              hist.write_bytes(state_bytes)
+              pathlib.Path('backup/state.json').write_bytes(state_bytes)
+              pathlib.Path('backup/paper.json').write_text(paper_raw, encoding='utf-8')
+              pathlib.Path('backup/health.json').write_text(health_raw, encoding='utf-8')
+              flag.write_text('1')
+              p = snap.get('paper') or {}
+              closed = sum(1 for t in (p.get('trades') or []) if t.get('status') == 'closed')
+              msg.write_text('daily backup %s: state (balance %s, next_id %s, %d closed) + paper + health' % (day, p.get('balance'), p.get('next_id'), closed))
+              print('daily backup written for', day)
           PY
 
       - name: Commit when changed
         run: |
-          if [ -f /tmp/unchanged ]; then exit 0; fi
+          if [ ! -f /tmp/changed ]; then exit 0; fi
           git config user.name "state-save"
           git config user.email "actions@users.noreply.github.com"
-          git add backup/state-live.json.gz
+          git add backup
           if git diff --cached --quiet; then exit 0; fi
-          git commit -m "state auto-save $(date -u +%FT%TZ)"
-          git push
+          git commit -m "$(cat /tmp/msg)"
+          git push || (git pull --rebase --autostash && git push)
