@@ -1,0 +1,72 @@
+name: state-save
+
+# Pulls the bot's live state every 5 minutes and keeps it in the repo as
+# backup/state-live.json.gz — the file the bot reads at boot (see persist.py).
+# No secret is needed: it only reads the bot's public /state and commits with
+# the workflow's own token. It never writes an older snapshot over a newer one.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: state-save
+  cancel-in-progress: false
+
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pull the live state
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 40 https://msnr-fvg-bot.onrender.com/state -o /tmp/state.json
+          python3 - <<'PY'
+          import gzip, json, pathlib
+
+          snap = json.loads(pathlib.Path('/tmp/state.json').read_text(encoding='utf-8'))
+          if not isinstance(snap, dict) or not snap.get('at'):
+              raise SystemExit('bad snapshot: no at')
+
+          out = pathlib.Path('backup/state-live.json.gz')
+          old_at = ''
+          if out.exists():
+              try:
+                  old_at = str(json.loads(gzip.decompress(out.read_bytes())).get('at') or '')
+              except Exception:
+                  old_at = ''
+          new_at = str(snap.get('at'))
+          if new_at <= old_at:
+              print('no newer state:', new_at, '<=', old_at)
+              pathlib.Path('/tmp/unchanged').write_text('1')
+              raise SystemExit(0)
+
+          out.parent.mkdir(parents=True, exist_ok=True)
+          blob = gzip.compress(
+              json.dumps(snap, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+              compresslevel=9,
+              mtime=0,
+          )
+          if out.exists() and out.read_bytes() == blob:
+              print('same bytes:', new_at)
+              pathlib.Path('/tmp/unchanged').write_text('1')
+              raise SystemExit(0)
+          out.write_bytes(blob)
+          print('saved state at', new_at, len(blob), 'bytes')
+          PY
+
+      - name: Commit when changed
+        run: |
+          if [ -f /tmp/unchanged ]; then exit 0; fi
+          git config user.name "state-save"
+          git config user.email "actions@users.noreply.github.com"
+          git add backup/state-live.json.gz
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "state auto-save $(date -u +%FT%TZ)"
+          git push
