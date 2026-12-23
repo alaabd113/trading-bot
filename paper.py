@@ -85,34 +85,54 @@ def by_key(state: dict, key: str) -> dict | None:
     return None
 
 
-def open_from_signal(state: dict, sig) -> dict | None:
-    """Open one paper trade for a signal, once. Returns the trade or None."""
+def open_from_signal(
+    state: dict,
+    sig,
+    fill_price: float | None = None,
+    opened_ts: int | None = None,
+) -> dict | None:
+    """Open one paper trade for a signal, once. Returns the trade or None.
+
+    When ``fill_price`` is given the entry is the market price at signal time
+    (what a platform fill gets at that moment) and the stop and targets keep
+    the signal's own distances from it, so the trade is judged the way the
+    platform judges it: same risk distance, entry from the fill.
+    """
     if by_key(state, sig.key) is not None:
         return None
-    risk_price = abs(float(sig.entry) - float(sig.stop))
+    zone_entry = float(sig.entry)
+    risk_price = abs(zone_entry - float(sig.stop))
     if risk_price <= 0:
         return None
     risk_usd = round(state["balance"] * RISK_PCT, 2)
     if risk_usd <= 0:
         return None
+    entry = float(fill_price) if fill_price else zone_entry
+    shift = entry - zone_entry
+    sign = 1.0 if sig.direction == "buy" else -1.0
+    stop = float(sig.stop) + shift
+    target = float(sig.target) + shift
     units = risk_usd / risk_price
     tp2 = getattr(sig, "tp2", None)
     tp3 = getattr(sig, "tp3", None)
     if not tp2 or not tp3:
-        sign = 1.0 if sig.direction == "buy" else -1.0
-        tp2 = tp2 or round(float(sig.entry) + sign * 3.0 * risk_price, 8)
-        tp3 = tp3 or round(float(sig.entry) + sign * 4.0 * risk_price, 8)
+        tp2 = tp2 or round(zone_entry + sign * 3.0 * risk_price, 8)
+        tp3 = tp3 or round(zone_entry + sign * 4.0 * risk_price, 8)
+    tp2 = float(tp2) + shift
+    tp3 = float(tp3) + shift
+    entry_ts = int(opened_ts) if opened_ts is not None else int(datetime.now(timezone.utc).timestamp())
     trade = {
         "id": int(state["next_id"]),
         "key": sig.key,
         "symbol": sig.symbol,
         "direction": sig.direction,
-        "entry": float(sig.entry),
-        "stop": float(sig.stop),
-        "target": float(sig.target),
-        "tp1": float(sig.target),
-        "tp2": float(tp2),
-        "tp3": float(tp3),
+        "entry": round(entry, 8),
+        "zone_entry": round(zone_entry, 8),
+        "stop": round(stop, 8),
+        "target": round(target, 8),
+        "tp1": round(target, 8),
+        "tp2": round(tp2, 8),
+        "tp3": round(tp3, 8),
         "hit_tp1": False,
         "hit_tp2": False,
         "hit_tp3": False,
@@ -124,6 +144,7 @@ def open_from_signal(state: dict, sig) -> dict | None:
         "status": "open",
         "opened_at": store.now_iso(),
         "fill_time": int(sig.fill_time),
+        "entry_ts": entry_ts,
         "exit": None,
         "closed_at": None,
         "pnl": None,
@@ -175,6 +196,50 @@ def _walk(trade: dict, candles: list[dict]):
     return None
 
 
+def _walk_minutes(trade: dict, minutes: list[dict]):
+    """First stop/target touch on 1-minute bars from the entry moment on.
+
+    The trade is followed from the minute it was opened (``entry_ts``), the
+    way the platform follows an open position: whichever level the price
+    touches first, in time order, decides the result.
+    """
+    stop = trade["stop"]
+    target = trade["target"]
+    buy = trade["direction"] == "buy"
+    start = int(trade.get("entry_ts") or trade["fill_time"])
+    tp_levels = (
+        float(trade.get("tp1") or target),
+        float(trade.get("tp2") or 0.0),
+        float(trade.get("tp3") or 0.0),
+    )
+    hits = [False, False, False]
+    max_fav = None
+    for candle in minutes:
+        ts = int(candle["ts"])
+        if ts < start:
+            continue
+        hi = float(candle["high"])
+        lo = float(candle["low"])
+        fav = hi if buy else lo
+        if max_fav is None or (fav > max_fav if buy else fav < max_fav):
+            max_fav = fav
+        for idx, level in enumerate(tp_levels):
+            if level and not hits[idx]:
+                if (buy and hi >= level) or (not buy and lo <= level):
+                    hits[idx] = True
+        if buy:
+            if lo <= stop:
+                return stop, ts, "stop", hits, max_fav
+            if hi >= target:
+                return target, ts, "target", hits, max_fav
+        else:
+            if hi >= stop:
+                return stop, ts, "stop", hits, max_fav
+            if lo <= target:
+                return target, ts, "target", hits, max_fav
+    return None
+
+
 def _book(state: dict, trade: dict, exit_price: float, ts: int, reason: str) -> dict:
     direction = 1 if trade["direction"] == "buy" else -1
     gross = (float(exit_price) - float(trade["entry"])) * direction * float(trade["units"])
@@ -193,14 +258,27 @@ def _book(state: dict, trade: dict, exit_price: float, ts: int, reason: str) -> 
     return trade
 
 
-def evaluate(state: dict, candles_by_symbol: dict[str, list[dict]]) -> list[dict]:
-    """Close every open trade whose stop or target a closed bar has touched."""
+def evaluate(
+    state: dict,
+    candles_by_symbol: dict[str, list[dict]],
+    minute_by_symbol: dict[str, list[dict]] | None = None,
+) -> list[dict]:
+    """Close every open trade whose stop or target was touched.
+
+    A trade opened from the live fill (``entry_ts``) is walked on 1-minute
+    bars from that moment; an older trade without it falls back to the closed
+    hourly bars. Without minute data the hourly walk is used too.
+    """
     closed: list[dict] = []
     for trade in open_trades(state):
         candles = candles_by_symbol.get(trade["symbol"]) or []
-        if not candles:
+        minutes = (minute_by_symbol or {}).get(trade["symbol"]) or []
+        if trade.get("entry_ts") and minutes:
+            hit = _walk_minutes(trade, minutes)
+        elif candles:
+            hit = _walk(trade, candles)
+        else:
             continue
-        hit = _walk(trade, candles)
         if not hit:
             continue
         exit_price, ts, reason, hits, max_fav = hit
