@@ -3,7 +3,8 @@ name: state-save
 # Pulls the bot's live state every 5 minutes and keeps it in the repo:
 #  - backup/state-live.json.gz every time the snapshot is newer (the file the bot
 #    reads at boot, see persist.py);
-#  - once a day after 22:30 UTC (the daily backup time): backup/state.json,
+#  - once a day (the first run that sees each UTC day; GitHub's cron can skip the
+#    22:30 UTC window, so the daily file is not tied to that hour): backup/state.json,
 #    backup/paper.json, backup/health.json and backup/history/YYYY-MM-DD.json.
 # No secret is needed: it only reads the bot's public endpoints and commits with
 # the workflow's own token. It never writes an older snapshot over a newer one.
@@ -81,10 +82,10 @@ jobs:
           else:
               print('no newer state:', new_at, '<=', old_at)
 
-          # 2) daily backup files once a day, after 22:30 UTC
+          # 2) daily backup files: once for each UTC day the state belongs to
           day = new_at[:10]
           hist = pathlib.Path('backup/history/%s.json' % day)
-          if new_at[11:16] >= '22:30' and not hist.exists():
+          if not hist.exists():
               hist.parent.mkdir(parents=True, exist_ok=True)
               state_bytes = state_path.read_bytes()
               hist.write_bytes(state_bytes)
